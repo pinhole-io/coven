@@ -16,7 +16,8 @@ use coven_tools::{
     SleepDirective, SleepSlot, StageSummary, TakeoverNotice, ToolApprovalRequest,
     UnattendedCallbacks, export_guest_diff_to_worktree, export_guest_diff_to_worktree_with_message,
     prune_inline_screenshots, register_autonomy_tools, register_browser_dom_tools,
-    register_coding_tools, register_desktop_tools, sanitize_error_message, stage_host_directory,
+    register_coding_tools, register_desktop_tools, register_takeover_tool,
+    sanitize_error_message, stage_host_directory,
 };
 use jig::{
     AgentRunner, ApiMode, StreamPiece, SuperGlueCompleter, ToolPoint, TurnError, TurnInput,
@@ -41,7 +42,7 @@ use crate::runtime::{
     build_volatile_blocks,
 };
 use crate::spec::{
-    BotId, BotPresence, BotSpec, BotSummary, BotTurnEvent, TranscriptEntry, TranscriptRole,
+    BotId, BotPresence, BotSpec, BotSummary, BotTurnEvent, TranscriptEntry, TranscriptRole, VmMode,
 };
 use crate::store::{BotStore, is_allow_always_forbidden, now_unix};
 use crate::vm_manager::VmLeaseManager;
@@ -546,16 +547,28 @@ impl BotRoster {
             .await
             .map_err(|err| CovenError::Turn(err.to_string()))?;
 
-            register_desktop_tools(
-                &tools,
-                Arc::clone(&vm_provider),
-                screenshots.clone(),
-                Some(Arc::clone(&approval)),
-                Arc::clone(&callbacks),
-                cancel.clone(),
-            )
-            .await
-            .map_err(|err| CovenError::Turn(err.to_string()))?;
+            if spec.vm_mode == VmMode::Hybrid {
+                register_desktop_tools(
+                    &tools,
+                    Arc::clone(&vm_provider),
+                    screenshots.clone(),
+                    Some(Arc::clone(&approval)),
+                    Arc::clone(&callbacks),
+                    cancel.clone(),
+                )
+                .await
+                .map_err(|err| CovenError::Turn(err.to_string()))?;
+            } else {
+                register_takeover_tool(
+                    &tools,
+                    Arc::clone(&vm_provider),
+                    Some(Arc::clone(&approval)),
+                    Arc::clone(&callbacks),
+                    cancel.clone(),
+                )
+                .await
+                .map_err(|err| CovenError::Turn(err.to_string()))?;
+            }
         }
 
         // Optional `porque` memory retrieval under disjoint `AgentScope::Bot(bot_id)`.
@@ -1092,7 +1105,6 @@ mod tests {
     use wiremock::{Mock, MockServer as WireMockServer, Request, ResponseTemplate};
 
     use super::*;
-    use crate::spec::VmMode;
 
     type TestResult = std::result::Result<(), Box<dyn std::error::Error>>;
 
@@ -1518,7 +1530,7 @@ mod tests {
 
         let bot_id = BotId::parse("gui-worker")?;
         roster
-            .create_bot(BotSpec::new(bot_id.clone(), "GUI Worker", VmMode::Browser))
+            .create_bot(BotSpec::new(bot_id.clone(), "GUI Worker", VmMode::Hybrid))
             .await?;
 
         // Open interactive live view before turn starts -> `kevind` enters HUMAN_IN_CONTROL!
@@ -1556,6 +1568,69 @@ mod tests {
             .run_turn(BotTurnRequest::user(bot_id, "Click button at (50, 50)"))
             .await?;
         assert_eq!(outcome.reply, "Clicked after human released control.");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn browser_mode_routes_to_browser_dom_without_computer_action_or_answer_lane()
+    -> TestResult {
+        let kevin_mock = KevinMockServer::start().await;
+        let api_mock = WireMockServer::start().await;
+
+        let tmp = tempfile::tempdir()?;
+        let store = BotStore::open(tmp.path().join("coven-browser-lane.sqlite")).await?;
+        let vm_manager = Arc::new(VmLeaseManager::new(kevin_mock.client(), store.clone()));
+
+        let mut creds = ProviderCredentials::default();
+        creds.set_gateway(api_mock.uri(), "ts-gateway-key");
+
+        let roster = BotRoster::new(store, vm_manager)?.with_base_url(api_mock.uri());
+        roster.set_credentials(creds);
+
+        let bot_id = BotId::parse("browser-only")?;
+        roster
+            .create_bot(BotSpec::new(
+                bot_id.clone(),
+                "Browser Only",
+                VmMode::Browser,
+            ))
+            .await?;
+
+        let saw_tool_names: Arc<StdMutex<Vec<String>>> = Arc::new(StdMutex::new(Vec::new()));
+        let saw_for_mock = Arc::clone(&saw_tool_names);
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(move |req: &Request| {
+                let parsed: Value = serde_json::from_slice(&req.body).unwrap_or_default();
+                if let Some(tools) = parsed.get("tools").and_then(Value::as_array)
+                    && let Ok(mut names) = saw_for_mock.lock()
+                {
+                    for t in tools {
+                        if let Some(name) = t.pointer("/function/name").and_then(Value::as_str) {
+                            names.push(name.to_owned());
+                        }
+                    }
+                }
+                ResponseTemplate::new(200)
+                    .set_body_raw(sse_text_reply("Browser ready."), "text/event-stream")
+            })
+            .mount(&api_mock)
+            .await;
+
+        let outcome = roster
+            .run_turn(BotTurnRequest::user(
+                bot_id,
+                "You are awake. Carry out your role:\n\nfetch weather for fresno ca",
+            ))
+            .await?;
+
+        assert_eq!(outcome.lane, "browser_dom");
+        let tools_exposed = saw_tool_names.lock().map_err(|e| e.to_string())?.clone();
+        assert!(tools_exposed.iter().any(|n| n == "web_search"));
+        assert!(tools_exposed.iter().any(|n| n == "agentic_crawl"));
+        assert!(tools_exposed.iter().any(|n| n == "request_human_takeover"));
+        assert!(!tools_exposed.iter().any(|n| n == "computer_action"));
+        assert!(!tools_exposed.iter().any(|n| n == "fetch"));
         Ok(())
     }
 }

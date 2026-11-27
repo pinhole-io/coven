@@ -364,6 +364,52 @@ impl BotStore {
         .await
     }
 
+    /// Resets transient active presences (`Working`, `WaitingApproval`, `HumanTakeover`) back
+    /// to [`BotPresence::Idle`] after a daemon restart when no turns are running in memory.
+    pub async fn reset_stale_presences(&self) -> Result<usize> {
+        self.run_db(move |conn| {
+            let now = now_unix();
+            let idle_json = serde_json::to_string(&BotPresence::Idle)?;
+            let mut stmt = conn
+                .prepare("SELECT bot_id, presence_json FROM bots")
+                .map_err(|err| CovenError::Database(err.to_string()))?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })
+                .map_err(|err| CovenError::Database(err.to_string()))?;
+
+            let mut stale_ids = Vec::new();
+            for row in rows {
+                let (bot_id, presence_json) =
+                    row.map_err(|err| CovenError::Database(err.to_string()))?;
+                let presence: BotPresence = serde_json::from_str(&presence_json)?;
+                if matches!(
+                    presence,
+                    BotPresence::Working
+                        | BotPresence::WaitingApproval
+                        | BotPresence::HumanTakeover { .. }
+                ) {
+                    stale_ids.push(bot_id);
+                }
+            }
+            drop(stmt);
+
+            let mut reset_count = 0usize;
+            for bot_id in stale_ids {
+                let updated = conn
+                    .execute(
+                        "UPDATE bots SET presence_json = ?1, updated_at_unix = ?2 WHERE bot_id = ?3",
+                        params![idle_json, now as i64, bot_id],
+                    )
+                    .map_err(|err| CovenError::Database(err.to_string()))?;
+                reset_count += updated;
+            }
+            Ok(reset_count)
+        })
+        .await
+    }
+
     /// Persists UI-friendly [`TranscriptEntry`] rows and replaces the thread's scrubbed [`ChatMessage`]
     /// continuation transcript in `bot_messages` (never storing `data:image/` base64 payloads!).
     pub async fn save_turn_transcript(
@@ -856,6 +902,67 @@ mod tests {
             store.get_bot(&bot_id).await,
             Err(CovenError::NotFound(_))
         ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn reset_stale_presences_clears_transient_states_only()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let store = BotStore::open(&tmp.path().join("coven.sqlite")).await?;
+        let mk_spec = |name: &str| -> Result<BotSpec> {
+            let mut spec = BotSpec::new(BotId::new(name)?, name, VmMode::Browser);
+            spec.system_prompt = "Role".to_owned();
+            Ok(spec)
+        };
+
+        let working = BotId::new("working-bot")?;
+        let approval = BotId::new("approval-bot")?;
+        let takeover = BotId::new("takeover-bot")?;
+        let sleeping = BotId::new("sleeping-bot")?;
+        let errored = BotId::new("errored-bot")?;
+
+        for spec in [
+            mk_spec("working-bot")?,
+            mk_spec("approval-bot")?,
+            mk_spec("takeover-bot")?,
+            mk_spec("sleeping-bot")?,
+            mk_spec("errored-bot")?,
+        ] {
+            store.create_bot(&spec).await?;
+        }
+
+        store.set_presence(&working, &BotPresence::Working).await?;
+        store
+            .set_presence(&approval, &BotPresence::WaitingApproval)
+            .await?;
+        store
+            .set_presence(
+                &takeover,
+                &BotPresence::HumanTakeover {
+                    reason: "login".to_owned(),
+                    view_url: "http://127.0.0.1:6080".to_owned(),
+                    ws_url: "ws://127.0.0.1:6080".to_owned(),
+                },
+            )
+            .await?;
+        let sleep_presence = BotPresence::Sleeping {
+            wake_unix: 9_999,
+            note: "wait".to_owned(),
+        };
+        store.set_presence(&sleeping, &sleep_presence).await?;
+        let err_presence = BotPresence::Errored {
+            message: "boom".to_owned(),
+        };
+        store.set_presence(&errored, &err_presence).await?;
+
+        let reset = store.reset_stale_presences().await?;
+        assert_eq!(reset, 3);
+        assert_eq!(store.get_bot(&working).await?.presence, BotPresence::Idle);
+        assert_eq!(store.get_bot(&approval).await?.presence, BotPresence::Idle);
+        assert_eq!(store.get_bot(&takeover).await?.presence, BotPresence::Idle);
+        assert_eq!(store.get_bot(&sleeping).await?.presence, sleep_presence);
+        assert_eq!(store.get_bot(&errored).await?.presence, err_presence);
         Ok(())
     }
 }

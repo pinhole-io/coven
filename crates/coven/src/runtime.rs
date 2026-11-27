@@ -59,18 +59,12 @@ const CODING_UNATTENDED_TOOLS: &[&str] = &[
 const BROWSER_ATTENDED_TOOLS: &[&str] = &[
     "web_search",
     "agentic_crawl",
-    "computer_action",
     "request_human_takeover",
     "bot_sleep",
     "ask_user",
 ];
 
-const BROWSER_UNATTENDED_TOOLS: &[&str] = &[
-    "web_search",
-    "agentic_crawl",
-    "computer_action",
-    "bot_sleep",
-];
+const BROWSER_UNATTENDED_TOOLS: &[&str] = &["web_search", "agentic_crawl", "bot_sleep"];
 
 const HYBRID_ATTENDED_TOOLS: &[&str] = &[
     "vm_read",
@@ -104,8 +98,13 @@ const HYBRID_UNATTENDED_TOOLS: &[&str] = &[
     "bot_sleep",
 ];
 
-const BROWSER_DOM_LANE_ALLOWLIST: &[&str] =
-    &["web_search", "agentic_crawl", "bot_sleep", "ask_user"];
+const BROWSER_DOM_LANE_ALLOWLIST: &[&str] = &[
+    "web_search",
+    "agentic_crawl",
+    "request_human_takeover",
+    "bot_sleep",
+    "ask_user",
+];
 
 const DESKTOP_PIXEL_LANE_ALLOWLIST: &[&str] = &[
     "computer_action",
@@ -114,14 +113,9 @@ const DESKTOP_PIXEL_LANE_ALLOWLIST: &[&str] = &[
     "ask_user",
 ];
 
-const CODING_DRIVERS: &[&str] = &[CODE_VM_LANE_ID, ANSWER_LANE_ID];
-const BROWSER_DRIVERS: &[&str] = &[BROWSER_DOM_LANE_ID, DESKTOP_PIXEL_LANE_ID, ANSWER_LANE_ID];
-const HYBRID_DRIVERS: &[&str] = &[
-    CODE_VM_LANE_ID,
-    BROWSER_DOM_LANE_ID,
-    DESKTOP_PIXEL_LANE_ID,
-    ANSWER_LANE_ID,
-];
+const CODING_DRIVERS: &[&str] = &[CODE_VM_LANE_ID];
+const BROWSER_DRIVERS: &[&str] = &[BROWSER_DOM_LANE_ID];
+const HYBRID_DRIVERS: &[&str] = &[CODE_VM_LANE_ID, BROWSER_DOM_LANE_ID, DESKTOP_PIXEL_LANE_ID];
 
 /// Static `jig` [`AgentSpec`] for [`VmMode::Coding`] bots.
 pub static CODING_AGENT_SPEC: AgentSpec = AgentSpec {
@@ -149,7 +143,7 @@ pub static CODING_AGENT_SPEC: AgentSpec = AgentSpec {
 /// Static `jig` [`AgentSpec`] for [`VmMode::Browser`] bots.
 pub static BROWSER_AGENT_SPEC: AgentSpec = AgentSpec {
     id: "coven-browser",
-    prompt: "You are an autonomous Coven browser and desktop bot operating an isolated graphical Linux microVM. Use web_search and agentic_crawl to search and read pages inside the VM Chromium browser, computer_action for graphical desktop interaction or when a site blocks automated search, and request_human_takeover when human authentication or 2FA is required.",
+    prompt: "You are an autonomous Coven browser bot operating an isolated microVM Chromium browser. Use web_search only to discover URLs, and always use agentic_crawl to view, read, click, type, scroll, and walk web pages inside the VM Chromium browser. Use request_human_takeover when human authentication or 2FA is required.",
     instructions: "",
     tools: ToolPolicy {
         single_attended: ToolSet::Only(BROWSER_ATTENDED_TOOLS),
@@ -172,7 +166,7 @@ pub static BROWSER_AGENT_SPEC: AgentSpec = AgentSpec {
 /// Static `jig` [`AgentSpec`] for [`VmMode::Hybrid`] bots.
 pub static HYBRID_AGENT_SPEC: AgentSpec = AgentSpec {
     id: "coven-hybrid",
-    prompt: "You are an autonomous Coven workstation bot operating an isolated Linux microVM with both /workspace coding tools and a graphical Chromium desktop. Choose the cleanest tool surface for each step, never expose secrets in plain text, and use bot_sleep when scheduling follow-ups.",
+    prompt: "You are an autonomous Coven workstation bot operating an isolated Linux microVM with /workspace coding tools, a VM Chromium browser, and a graphical X11 desktop. Use web_search to discover URLs, always use agentic_crawl to view and walk web pages inside the VM Chromium browser, use computer_action only for non-browser graphical desktop apps, never expose secrets in plain text, and use bot_sleep when scheduling follow-ups.",
     instructions: "",
     tools: ToolPolicy {
         single_attended: ToolSet::Only(HYBRID_ATTENDED_TOOLS),
@@ -202,7 +196,7 @@ pub const fn agent_spec_for_mode(mode: VmMode) -> &'static AgentSpec {
     }
 }
 
-/// Builds the full multi-lane [`StaticDriver`] table (`code_vm`, `browser_dom`, `desktop_pixel`, `answer`)
+/// Builds the multi-lane [`StaticDriver`] table (`code_vm`, `browser_dom`, `desktop_pixel`)
 /// so `jig` narrows to `AgentSpec::drivers` and invokes its chooser when `drivers.len() > 1`.
 #[must_use]
 pub fn build_multi_lane_drivers(max_rounds: u32) -> Vec<Arc<dyn EngineDriver>> {
@@ -219,7 +213,7 @@ pub fn build_multi_lane_drivers(max_rounds: u32) -> Vec<Arc<dyn EngineDriver>> {
         }),
         Arc::new(StaticDriver {
             id: BROWSER_DOM_LANE_ID,
-            chooser_line: "Search the web or read pages in the VM Chromium browser using web_search and agentic_crawl.",
+            chooser_line: "Discover URLs with web_search and always view, read, click, or walk web pages inside the VM Chromium browser with agentic_crawl.",
             budget: Budget::research(),
             task: Some(TaskType::Research),
             allowlist: BROWSER_DOM_LANE_ALLOWLIST,
@@ -229,23 +223,13 @@ pub fn build_multi_lane_drivers(max_rounds: u32) -> Vec<Arc<dyn EngineDriver>> {
         }),
         Arc::new(StaticDriver {
             id: DESKTOP_PIXEL_LANE_ID,
-            chooser_line: "Drive the graphical X11 desktop with mouse/keyboard screenshots or request human takeover.",
+            chooser_line: "Drive non-browser graphical X11 desktop apps with mouse/keyboard screenshots or request human takeover (never for web browsing).",
             budget: Budget::tool_loop(),
             task: None,
             allowlist: DESKTOP_PIXEL_LANE_ALLOWLIST,
             prompt: "",
             rounds: Some(max_rounds),
             deny_tools: false,
-        }),
-        Arc::new(StaticDriver {
-            id: ANSWER_LANE_ID,
-            chooser_line: "Reply directly in conversation when no VM, browser, or autonomy tool is needed.",
-            budget: Budget::answer(),
-            task: Some(TaskType::Chat),
-            allowlist: &[],
-            prompt: "",
-            rounds: Some(1),
-            deny_tools: true,
         }),
     ]
 }
@@ -254,14 +238,14 @@ pub fn build_multi_lane_drivers(max_rounds: u32) -> Vec<Arc<dyn EngineDriver>> {
 /// when 1 tool driver is configured (for example when System One chooser credentials are absent).
 #[must_use]
 pub fn build_sole_tool_driver(mode: VmMode, max_rounds: u32) -> Vec<Arc<dyn EngineDriver>> {
-    let primary_id = match mode {
-        VmMode::Coding | VmMode::Hybrid => CODE_VM_LANE_ID,
-        VmMode::Browser => DESKTOP_PIXEL_LANE_ID,
+    let (primary_id, budget) = match mode {
+        VmMode::Coding | VmMode::Hybrid => (CODE_VM_LANE_ID, Budget::code()),
+        VmMode::Browser => (BROWSER_DOM_LANE_ID, Budget::research()),
     };
     vec![Arc::new(StaticDriver {
         id: primary_id,
         chooser_line: "Execute tools permitted by this bot's microVM mode.",
-        budget: Budget::code(),
+        budget,
         task: None,
         allowlist: &[],
         prompt: "",
@@ -287,24 +271,17 @@ pub fn build_coven_workflows(max_rounds: u32) -> WorkflowRegistry {
         ),
         (
             "coven/browser-dom",
-            "Search the web or read pages in the VM Chromium browser using web_search and agentic_crawl.",
+            "Discover URLs with web_search and always view, read, click, or walk web pages inside the VM Chromium browser with agentic_crawl.",
             BROWSER_DOM_LANE_ID,
             TaskType::Research,
             rounds,
         ),
         (
             "coven/desktop-pixel",
-            "Control the graphical X11 desktop via screenshots, clicks, typing, or human takeover.",
+            "Control non-browser graphical X11 desktop apps via screenshots, clicks, typing, or human takeover.",
             DESKTOP_PIXEL_LANE_ID,
             TaskType::Chat,
             rounds,
-        ),
-        (
-            "coven/answer",
-            "Answer directly from conversation context without invoking tools.",
-            ANSWER_LANE_ID,
-            TaskType::Chat,
-            1,
         ),
     ] {
         let _ = registry.register(WorkflowSpec {
@@ -339,7 +316,11 @@ pub fn build_volatile_blocks(
     }
     if spec.vm_mode.supports_browser_desktop() {
         let scope = CredentialScope::from_aliases(&spec.credential_aliases);
-        blocks.push(build_vm_browser_prompt(lockbox, &scope));
+        blocks.push(build_vm_browser_prompt(
+            lockbox,
+            &scope,
+            spec.vm_mode == VmMode::Hybrid,
+        ));
     }
     if unattended {
         blocks.push(
@@ -354,17 +335,25 @@ pub fn build_volatile_blocks(
 }
 
 const VM_BROWSER_PROMPT: &str = "\
-## VM browser and desktop tools
-- All browsing runs inside your isolated microVM Chromium browser and X11 desktop.
-- Use `web_search` to search the web and return result snippets. Call `web_search` one query at a time and inspect the results before deciding whether another search is needed.
-- Use `agentic_crawl` to open and read a direct page URL, follow links, fill forms, or complete a workflow in the VM Chromium browser.
-- Do not pass a search-engine results page as the `agentic_crawl` seed URL.
-- When using `computer_action`, scroll in small steps (2 to 4 wheel notches or ~300 px) and inspect the returned screenshot before deciding the next action.
+## VM browser tools
+- All web browsing runs inside your isolated microVM Chromium browser.
+- Use `web_search` only to search the web and discover candidate URLs. Call `web_search` one query at a time and inspect the results.
+- Always use `agentic_crawl` to view, read, click, type, scroll, and walk web pages inside the VM Chromium browser. Do NOT answer live, dynamic, or page-specific questions from `web_search` snippets alone, and do NOT repeat `web_search` instead of opening a page with `agentic_crawl`.
+- Do not pass a search-engine results page as the `agentic_crawl` `seed_url`.
 - Do not put secrets in a search query, URL, goal, or extraction schema.
 - Put non-secret form values in `agentic_crawl.inputs`, and use a listed `credential` profile alias for passwords or other secrets.";
 
-fn build_vm_browser_prompt(lockbox: Option<&Lockbox>, scope: &CredentialScope) -> String {
+const VM_DESKTOP_PROMPT_LINE: &str = "\n- Use `computer_action` only for non-browser graphical X11 desktop apps (never for web browsing); scroll in small steps (2 to 4 wheel notches or ~300 px) and inspect the returned screenshot before deciding the next action.";
+
+fn build_vm_browser_prompt(
+    lockbox: Option<&Lockbox>,
+    scope: &CredentialScope,
+    include_desktop_pixel: bool,
+) -> String {
     let mut prompt = VM_BROWSER_PROMPT.to_owned();
+    if include_desktop_pixel {
+        prompt.push_str(VM_DESKTOP_PROMPT_LINE);
+    }
     let Some(lockbox) = lockbox else {
         return prompt;
     };
@@ -396,25 +385,40 @@ mod tests {
     use super::*;
 
     #[test]
-    fn browser_lanes_exclude_host_fetch_and_separate_dom_from_pixel() {
+    fn browser_mode_enforces_crawl_only_and_excludes_fetch_and_pixel() {
         assert!(!BROWSER_ATTENDED_TOOLS.contains(&"fetch"));
+        assert!(!BROWSER_ATTENDED_TOOLS.contains(&"computer_action"));
+        assert!(BROWSER_ATTENDED_TOOLS.contains(&"web_search"));
+        assert!(BROWSER_ATTENDED_TOOLS.contains(&"agentic_crawl"));
+        assert!(BROWSER_ATTENDED_TOOLS.contains(&"request_human_takeover"));
         assert!(!BROWSER_UNATTENDED_TOOLS.contains(&"fetch"));
+        assert!(!BROWSER_UNATTENDED_TOOLS.contains(&"computer_action"));
         assert!(!HYBRID_ATTENDED_TOOLS.contains(&"fetch"));
         assert!(!HYBRID_UNATTENDED_TOOLS.contains(&"fetch"));
         assert!(!BROWSER_DOM_LANE_ALLOWLIST.contains(&"fetch"));
         assert!(BROWSER_DOM_LANE_ALLOWLIST.contains(&"web_search"));
         assert!(BROWSER_DOM_LANE_ALLOWLIST.contains(&"agentic_crawl"));
+        assert!(BROWSER_DOM_LANE_ALLOWLIST.contains(&"request_human_takeover"));
         assert!(!BROWSER_DOM_LANE_ALLOWLIST.contains(&"computer_action"));
         assert!(DESKTOP_PIXEL_LANE_ALLOWLIST.contains(&"computer_action"));
         assert!(!DESKTOP_PIXEL_LANE_ALLOWLIST.contains(&"web_search"));
+        assert_eq!(BROWSER_DRIVERS, &[BROWSER_DOM_LANE_ID]);
+        assert_eq!(CODING_DRIVERS, &[CODE_VM_LANE_ID]);
+        assert!(!HYBRID_DRIVERS.contains(&ANSWER_LANE_ID));
     }
 
     #[test]
-    fn vm_browser_prompt_omits_fetch() {
-        let prompt = build_vm_browser_prompt(None, &CredentialScope::none());
-        assert!(!prompt.contains("`fetch`"));
-        assert!(prompt.contains("`web_search`"));
-        assert!(prompt.contains("`agentic_crawl`"));
-        assert!(prompt.contains("`computer_action`"));
+    fn vm_browser_prompt_omits_fetch_and_separates_hybrid_desktop_guidance() {
+        let browser_prompt = build_vm_browser_prompt(None, &CredentialScope::none(), false);
+        assert!(!browser_prompt.contains("`fetch`"));
+        assert!(browser_prompt.contains("`web_search`"));
+        assert!(browser_prompt.contains("`agentic_crawl`"));
+        assert!(!browser_prompt.contains("`computer_action`"));
+
+        let hybrid_prompt = build_vm_browser_prompt(None, &CredentialScope::none(), true);
+        assert!(!hybrid_prompt.contains("`fetch`"));
+        assert!(hybrid_prompt.contains("`web_search`"));
+        assert!(hybrid_prompt.contains("`agentic_crawl`"));
+        assert!(hybrid_prompt.contains("`computer_action`"));
     }
 }

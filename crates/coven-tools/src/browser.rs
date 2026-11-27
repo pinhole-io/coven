@@ -15,7 +15,8 @@ use charlotte::host::{
 };
 use charlotte::{
     BrowserConfig, BrowserHandle, CharlotteTool, CharlotteToolLimits, CharlotteToolSet,
-    ResolvedCredential, SearchConfig, ToolLlmContext, ToolRuntimeContext, charlotte_tool_specs,
+    ResolvedCredential, SearchBackendKind, SearchConfig, ToolLlmContext, ToolRuntimeContext,
+    charlotte_tool_specs, web_search as charlotte_web_search,
 };
 use kevin::SessionId;
 use lockbox::Lockbox;
@@ -27,8 +28,24 @@ use tokio_util::sync::CancellationToken;
 
 // local crate
 use crate::approval::{ApprovalDecision, ApprovalSink, ToolApprovalRequest};
-use crate::error::CovenToolsError;
+use crate::error::{CovenToolsError, sanitize_error_message};
 use crate::lease::VmSessionProvider;
+
+const MAX_SEARCH_QUERY_CHARS: usize = 2_000;
+
+const BOT_WEB_SEARCH_DESCRIPTION: &str = "\
+Run a multi-engine web search via SearXNG, or DuckDuckGo HTML when CHARLOTTE_SEARCH_BACKEND=browser. \
+Returns { title, url, snippet } rows for URL discovery only. \
+Do NOT answer live, dynamic, or detailed questions from search snippets alone, and do NOT repeat web_search to scrape a page; \
+open a promising result URL with `agentic_crawl` to view and walk the actual page inside the VM Chromium browser. \
+`site:` is a host plus the topic (`site:example.com topic`). Do not put a path after the host.";
+
+const BOT_AGENTIC_CRAWL_DESCRIPTION: &str = "\
+Required tool for viewing, reading, clicking, typing, scrolling, and walking web pages inside the isolated VM Chromium browser. \
+System One picks every click, type, follow, back, scroll, and stop on the live page. \
+Start from a direct content URL (for example from `web_search`); do not pass a search-engine results page as `seed_url`. \
+Pass non-secret form values in `inputs` (named fields) and use `credential` for passwords or other secrets. \
+Do not put secrets in `goal`.";
 
 /// Registered VM-backed browser DOM tool names exposed on `Browser` and `Hybrid` bots.
 ///
@@ -134,6 +151,7 @@ impl ToolRuntimeContext for CovenCharlotteRuntime {
 
 struct ConnectedCharlotte {
     session_id: SessionId,
+    browser: BrowserHandle,
     tool_set: Arc<CharlotteToolSet>,
 }
 
@@ -148,7 +166,7 @@ struct LazyCharlotteConnection {
 }
 
 impl LazyCharlotteConnection {
-    async fn resolve_tool(&self, id: CharlotteTool) -> Result<Arc<dyn Tool>, ToolInvokeError> {
+    async fn resolve_connected(&self) -> Result<(BrowserHandle, Arc<CharlotteToolSet>), ToolInvokeError> {
         let session = self
             .vm
             .ensure_session()
@@ -158,9 +176,8 @@ impl LazyCharlotteConnection {
         let mut guard = self.state.lock().await;
         if let Some(existing) = guard.as_ref()
             && &existing.session_id == session.id()
-            && let Some(found) = find_registered_tool(&existing.tool_set, id)
         {
-            return Ok(found);
+            return Ok((existing.browser.clone(), Arc::clone(&existing.tool_set)));
         }
 
         let _ = session
@@ -179,7 +196,7 @@ impl LazyCharlotteConnection {
             })?;
 
         let built = CharlotteToolSet::build_with_limits(
-            handle,
+            handle.clone(),
             &self.browser_config,
             &self.search_config,
             &self.http,
@@ -188,15 +205,24 @@ impl LazyCharlotteConnection {
             self.limits.clone(),
         )?;
         let tool_set = Arc::new(built);
-        let resolved =
-            find_registered_tool(&tool_set, id).ok_or_else(|| ToolInvokeError::UnknownTool {
-                name: id.name().to_owned(),
-            })?;
         *guard = Some(ConnectedCharlotte {
             session_id: session.id().clone(),
-            tool_set,
+            browser: handle.clone(),
+            tool_set: Arc::clone(&tool_set),
         });
-        Ok(resolved)
+        Ok((handle, tool_set))
+    }
+
+    async fn resolve_tool(&self, id: CharlotteTool) -> Result<Arc<dyn Tool>, ToolInvokeError> {
+        let (_browser, tool_set) = self.resolve_connected().await?;
+        find_registered_tool(&tool_set, id).ok_or_else(|| ToolInvokeError::UnknownTool {
+            name: id.name().to_owned(),
+        })
+    }
+
+    async fn resolve_browser(&self) -> Result<BrowserHandle, ToolInvokeError> {
+        let (browser, _tool_set) = self.resolve_connected().await?;
+        Ok(browser)
     }
 }
 
@@ -213,6 +239,98 @@ struct LazyCharlotteTool {
     conn: Arc<LazyCharlotteConnection>,
 }
 
+fn parse_search_args(
+    arguments: &Value,
+    max_allowed: usize,
+) -> Result<(&str, usize), ToolInvokeError> {
+    let query = arguments
+        .get("query")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| ToolInvokeError::handler("missing string field: query", None))?;
+    if query.trim().is_empty() || query.chars().count() > MAX_SEARCH_QUERY_CHARS {
+        return Err(ToolInvokeError::handler(
+            "search query length is invalid",
+            None,
+        ));
+    }
+    let max_results = arguments
+        .get("max_results")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(8)
+        .clamp(1, max_allowed as u64) as usize;
+    Ok((query, max_results))
+}
+
+impl LazyCharlotteTool {
+    async fn call_searxng_search(&self, arguments: &Value) -> Result<Value, ToolInvokeError> {
+        let (query, max_results) =
+            parse_search_args(arguments, self.conn.limits.max_search_results)?;
+
+        let search_fut = charlotte_web_search(
+            &self.conn.http,
+            None,
+            &self.conn.search_config,
+            query,
+            max_results,
+        );
+        let result = tokio::select! {
+            biased;
+            () = self.conn.runtime.cancelled() => {
+                return Err(ToolInvokeError::handler(
+                    "web_search cancelled",
+                    Some("cancelled".to_owned()),
+                ));
+            }
+            res = search_fut => res,
+        };
+        result.map_err(|err| {
+            ToolInvokeError::handler(
+                sanitize_error_message(&err.to_string()),
+                Some("charlotte".to_owned()),
+            )
+        })
+    }
+
+    async fn call_browser_search_fallback(
+        &self,
+        arguments: &Value,
+        searxng_error: Value,
+    ) -> Result<Value, ToolInvokeError> {
+        let (query, max_results) =
+            parse_search_args(arguments, self.conn.limits.max_search_results)?;
+        let browser = match self.conn.resolve_browser().await {
+            Ok(browser) => browser,
+            Err(_) => return Ok(searxng_error),
+        };
+        let fallback_config = SearchConfig::new(
+            SearchBackendKind::Browser,
+            self.conn.search_config.searxng_base_url.clone(),
+            self.conn.search_config.web_search_cooldown,
+        );
+        let search_fut = charlotte_web_search(
+            &self.conn.http,
+            Some(&browser),
+            &fallback_config,
+            query,
+            max_results,
+        );
+        let result = tokio::select! {
+            biased;
+            () = self.conn.runtime.cancelled() => {
+                return Err(ToolInvokeError::handler(
+                    "web_search cancelled",
+                    Some("cancelled".to_owned()),
+                ));
+            }
+            res = search_fut => res,
+        };
+        match result {
+            Ok(value) => Ok(value),
+            Err(_) => Ok(searxng_error),
+        }
+    }
+}
+
 #[async_trait]
 impl Tool for LazyCharlotteTool {
     fn spec(&self) -> ToolSpec {
@@ -224,8 +342,27 @@ impl Tool for LazyCharlotteTool {
     }
 
     async fn call(&self, arguments: Value) -> Result<Value, ToolInvokeError> {
+        if self.id == CharlotteTool::WebSearch
+            && self.conn.search_config.backend == SearchBackendKind::Searxng
+        {
+            let searxng_res = self.call_searxng_search(&arguments).await?;
+            if searxng_res.get("error").and_then(Value::as_str) == Some("searxng_unreachable") {
+                return self
+                    .call_browser_search_fallback(&arguments, searxng_res)
+                    .await;
+            }
+            return Ok(searxng_res);
+        }
         let tool = self.conn.resolve_tool(self.id).await?;
         tool.call(arguments).await
+    }
+}
+
+fn bot_tool_description(tool_id: CharlotteTool) -> Option<&'static str> {
+    match tool_id {
+        CharlotteTool::WebSearch => Some(BOT_WEB_SEARCH_DESCRIPTION),
+        CharlotteTool::AgenticCrawl => Some(BOT_AGENTIC_CRAWL_DESCRIPTION),
+        CharlotteTool::Fetch => None,
     }
 }
 
@@ -260,7 +397,10 @@ pub fn build_browser_dom_tools(
         Arc::new(CharlotteApprovalAdapter::new(config.approval));
 
     let mut out = Vec::with_capacity(COVEN_BROWSER_TOOLS.len());
-    for (tool_id, spec) in COVEN_BROWSER_TOOLS.iter().copied().zip(specs) {
+    for (tool_id, mut spec) in COVEN_BROWSER_TOOLS.iter().copied().zip(specs) {
+        if let Some(description) = bot_tool_description(tool_id) {
+            spec.description = Some(description.to_owned());
+        }
         let lazy_inner: Arc<dyn Tool> = Arc::new(LazyCharlotteTool {
             id: tool_id,
             spec,
@@ -385,6 +525,176 @@ password = "gh-pass"
         assert!(recorded[0].requires_human);
 
         let _ = fs::remove_dir_all(dir);
+        Ok(())
+    }
+
+    struct CountingVmProvider {
+        ensure_calls: AtomicUsize,
+    }
+
+    impl CountingVmProvider {
+        fn new() -> Self {
+            Self {
+                ensure_calls: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl VmSessionProvider for CountingVmProvider {
+        async fn ensure_session(&self) -> kevin::Result<kevin::Session> {
+            self.ensure_calls.fetch_add(1, Ordering::SeqCst);
+            Err(kevin::Error::new(
+                kevin::ErrorCode::NotFound,
+                "no vm session in unit test",
+                false,
+            ))
+        }
+
+        async fn current_session(&self) -> Option<kevin::Session> {
+            None
+        }
+    }
+
+    #[tokio::test]
+    async fn bot_browser_tool_specs_require_agentic_crawl_and_omit_fetch()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let vm = Arc::new(CountingVmProvider::new());
+        let http = HttpClient::new(superglue::http::ClientConfig::default())?;
+        let tools = build_browser_dom_tools(BrowserToolsConfig {
+            vm,
+            http,
+            approval: Arc::new(crate::approval::AutoApproveSink::standard()),
+            lockbox: None,
+            credential_aliases: Vec::new(),
+            llm_context: None,
+            cancel: CancellationToken::new(),
+            search_config: SearchConfig::default(),
+            limits: CharlotteToolLimits::default(),
+        })?;
+
+        assert_eq!(tools.len(), 2);
+        let search_spec = tools[0].spec();
+        assert_eq!(search_spec.name, "web_search");
+        let search_desc = search_spec.description.as_deref().unwrap_or_default();
+        assert!(search_desc.contains("agentic_crawl"));
+        assert!(!search_desc.contains("fetch"));
+
+        let crawl_spec = tools[1].spec();
+        assert_eq!(crawl_spec.name, "agentic_crawl");
+        let crawl_desc = crawl_spec.description.as_deref().unwrap_or_default();
+        assert!(crawl_desc.contains("VM Chromium browser"));
+        assert!(!crawl_desc.contains("fetch"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn searxng_web_search_skips_vm_boot_while_agentic_crawl_requires_vm()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?;
+        let server = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf);
+                let body = r#"{"results":[{"title":"Fresno Weather","url":"https://weather.example.com/fresno","content":"Sunny 72F"}],"unresponsive_engines":[]}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        let vm = Arc::new(CountingVmProvider::new());
+        let http = HttpClient::new(superglue::http::ClientConfig::default())?;
+        let tools = build_browser_dom_tools(BrowserToolsConfig {
+            vm: Arc::clone(&vm) as Arc<dyn VmSessionProvider>,
+            http,
+            approval: Arc::new(crate::approval::AutoApproveSink::standard()),
+            lockbox: None,
+            credential_aliases: Vec::new(),
+            llm_context: None,
+            cancel: CancellationToken::new(),
+            search_config: SearchConfig::new(
+                SearchBackendKind::Searxng,
+                format!("http://{addr}"),
+                Duration::ZERO,
+            ),
+            limits: CharlotteToolLimits::default(),
+        })?;
+
+        let search_res = tools[0]
+            .call(json!({ "query": "fresno ca weather" }))
+            .await?;
+        assert_eq!(search_res["backend"], "searxng");
+        assert_eq!(
+            search_res["results"][0]["url"],
+            "https://weather.example.com/fresno"
+        );
+        assert_eq!(vm.ensure_calls.load(Ordering::SeqCst), 0);
+
+        let Err(crawl_err) = tools[1]
+            .call(json!({
+                "seed_url": "https://weather.example.com/fresno",
+                "goal": "read current weather"
+            }))
+            .await
+        else {
+            return Err("agentic_crawl must request the VM session".into());
+        };
+        assert!(crawl_err.to_string().contains("no vm session in unit test"));
+        assert_eq!(vm.ensure_calls.load(Ordering::SeqCst), 1);
+
+        let _ = server.join();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn searxng_unreachable_attempts_browser_fallback_and_returns_structured_error()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?;
+        let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
+        let server = std::thread::spawn(move || {
+            if let Ok((_stream, _)) = listener.accept() {
+                let _ = stop_rx.recv_timeout(Duration::from_secs(2));
+            }
+        });
+
+        let vm = Arc::new(CountingVmProvider::new());
+        let http = HttpClient::new(superglue::http::ClientConfig::default())?;
+        let tools = build_browser_dom_tools(BrowserToolsConfig {
+            vm: Arc::clone(&vm) as Arc<dyn VmSessionProvider>,
+            http,
+            approval: Arc::new(crate::approval::AutoApproveSink::standard()),
+            lockbox: None,
+            credential_aliases: Vec::new(),
+            llm_context: None,
+            cancel: CancellationToken::new(),
+            search_config: SearchConfig::new(
+                SearchBackendKind::Searxng,
+                format!("http://{addr}"),
+                Duration::ZERO,
+            )
+            .with_searxng_request_timeout(Duration::from_millis(100)),
+            limits: CharlotteToolLimits::default(),
+        })?;
+
+        let search_res = tools[0]
+            .call(json!({ "query": "fresno ca weather" }))
+            .await?;
+        let _ = stop_tx.send(());
+        let _ = server.join();
+
+        assert_eq!(search_res["error"], "searxng_unreachable");
+        assert_eq!(vm.ensure_calls.load(Ordering::SeqCst), 1);
         Ok(())
     }
 }

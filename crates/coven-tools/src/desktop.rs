@@ -480,6 +480,28 @@ impl Tool for RequestHumanTakeoverTool {
     }
 }
 
+/// Registers `request_human_takeover` onto `registry` without registering `computer_action`.
+pub async fn register_takeover_tool(
+    registry: &ToolRegistry,
+    vm: Arc<dyn VmSessionProvider>,
+    approval: Option<Arc<dyn ApprovalSink>>,
+    callbacks: Arc<dyn BotHostCallbacks>,
+    cancel: CancellationToken,
+) -> Result<(), ToolInvokeError> {
+    let policy = ToolRetryPolicy {
+        on_error: OnToolError::Skip,
+    };
+    registry
+        .register_with_policy(
+            Arc::new(RequestHumanTakeoverTool::new(
+                vm, approval, callbacks, cancel,
+            )),
+            policy,
+        )
+        .await?;
+    Ok(())
+}
+
 /// Registers `computer_action` and `request_human_takeover` onto `registry`.
 pub async fn register_desktop_tools(
     registry: &ToolRegistry,
@@ -500,18 +522,10 @@ pub async fn register_desktop_tools(
                 Arc::clone(&callbacks),
                 cancel.clone(),
             )),
-            policy.clone(),
-        )
-        .await?;
-    registry
-        .register_with_policy(
-            Arc::new(RequestHumanTakeoverTool::new(
-                vm, approval, callbacks, cancel,
-            )),
             policy,
         )
         .await?;
-    Ok(())
+    register_takeover_tool(registry, vm, approval, callbacks, cancel).await
 }
 
 #[cfg(test)]

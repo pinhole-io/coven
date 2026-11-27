@@ -36,7 +36,8 @@ pub use desktop::{
     COMPUTER_ACTION_TOOL, ComputerActionTool, DEFAULT_KEEP_LATEST_SCREENSHOTS, DESKTOP_TOOL_NAMES,
     PRIOR_SCREENSHOT_OMITTED, REQUEST_HUMAN_TAKEOVER_TOOL, RequestHumanTakeoverTool,
     STORAGE_SCREENSHOT_OMITTED, ScreenshotQueue, parse_computer_action_input,
-    prune_inline_screenshots, register_desktop_tools, scrub_transcript_images_for_storage,
+    prune_inline_screenshots, register_desktop_tools, register_takeover_tool,
+    scrub_transcript_images_for_storage,
 };
 pub use error::{CovenToolsError, Result, sanitize_error_message};
 pub use lease::{VmLease, VmSessionProvider};
