@@ -1,0 +1,34 @@
+[package]
+name = "coven-tools"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "VM coding, browser DOM, desktop pixel, takeover, and autonomy tools for Coven bots"
+
+[lints]
+workspace = true
+
+[dependencies]
+async-trait.workspace = true
+base64.workspace = true
+charlotte.workspace = true
+flate2.workspace = true
+kevin.workspace = true
+lockbox.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+superglue.workspace = true
+tar.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+kevin = { path = "../../../kevin/crates/kevin", features = ["test-util"] }
+lockbox = { path = "../../../lockbox", features = ["test-util"] }
+tempfile.workspace = true
+wiremock.workspace = true

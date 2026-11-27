@@ -1,0 +1,36 @@
+[package]
+name = "coven"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Autonomous microVM bot roster, SQLite state store, lease manager, and turn runtime"
+
+[lints]
+workspace = true
+
+[dependencies]
+async-trait.workspace = true
+base64.workspace = true
+charlotte.workspace = true
+coven-tools.workspace = true
+jig.workspace = true
+kevin.workspace = true
+lockbox.workspace = true
+porque.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+superglue.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+kevin = { path = "../../../kevin/crates/kevin", features = ["test-util"] }
+lockbox = { path = "../../../lockbox", features = ["test-util"] }
+tempfile.workspace = true
+wiremock.workspace = true
