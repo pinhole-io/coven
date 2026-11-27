@@ -12,7 +12,9 @@ use kevin::{Action, ErrorCode, ScreenshotOptions};
 use serde_json::{Value, json};
 use superglue::chat::RoundBoundary;
 use superglue::openai::{ChatMessage, ContentPart, ImageUrl, MessageContent};
-use superglue::tools::{Tool, ToolContextPolicy, ToolInvokeError, ToolRegistry, ToolSpec};
+use superglue::tools::{
+    OnToolError, Tool, ToolContextPolicy, ToolInvokeError, ToolRegistry, ToolRetryPolicy, ToolSpec,
+};
 use tokio_util::sync::CancellationToken;
 
 // local crate
@@ -238,17 +240,41 @@ impl Tool for ComputerActionTool {
                     "x": { "type": "integer", "minimum": 0 },
                     "y": { "type": "integer", "minimum": 0 },
                     "button": { "type": "string" },
-                    "text": { "type": "string" },
+                    "text": {
+                        "type": "string",
+                        "description": "Text to type for action='type' or type='type', or key chord for action='key' (for example 'Return' or 'ctrl+l')."
+                    },
                     "keys": {
                         "type": "array",
-                        "items": { "type": "string" }
+                        "items": { "type": "string" },
+                        "description": "Key names for type='keypress' or action='key' (for example ['Return'] or ['Control', 'l'])."
                     },
-                    "scroll_direction": { "type": "string" },
-                    "scroll_amount": { "type": "integer" },
-                    "delta_x": { "type": "integer" },
-                    "delta_y": { "type": "integer" },
-                    "scroll_x": { "type": "integer" },
-                    "scroll_y": { "type": "integer" },
+                    "scroll_direction": {
+                        "type": "string",
+                        "description": "Scroll direction for action='scroll': 'up', 'down', 'left', or 'right'."
+                    },
+                    "scroll_amount": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 6,
+                        "description": "Mouse wheel notches (~100 px each). Use small steps of 2 to 4 and inspect the screenshot before scrolling again."
+                    },
+                    "delta_x": {
+                        "type": "integer",
+                        "description": "Horizontal wheel notches (capped at 6 per call)."
+                    },
+                    "delta_y": {
+                        "type": "integer",
+                        "description": "Vertical wheel notches (positive down, negative up; capped at 6 per call). Use 2 to 4 and check the screenshot before continuing."
+                    },
+                    "scroll_x": {
+                        "type": "integer",
+                        "description": "OpenAI-style horizontal scroll in pixels (converted to wheel notches, capped at ~600 px per call)."
+                    },
+                    "scroll_y": {
+                        "type": "integer",
+                        "description": "OpenAI-style vertical scroll in pixels (positive down, negative up; use ~250 to 400 px per call and inspect the screenshot before scrolling again)."
+                    },
                     "duration_ms": { "type": "integer", "minimum": 0, "maximum": 60000 },
                     "delay_ms": { "type": "integer", "minimum": 0, "maximum": 1000 }
                 },
@@ -256,7 +282,7 @@ impl Tool for ComputerActionTool {
             }),
         )
         .with_description(
-            "Execute a desktop mouse/keyboard/screenshot action inside the graphical VM and attach a fresh desktop screenshot on the next round.",
+            "Execute a desktop mouse/keyboard/screenshot action inside the graphical VM and attach a fresh desktop screenshot on the next round. When scrolling, move in small steps (2-4 wheel ticks or ~300 px) and inspect the screenshot before deciding the next action.",
         )
     }
 
@@ -463,18 +489,27 @@ pub async fn register_desktop_tools(
     callbacks: Arc<dyn BotHostCallbacks>,
     cancel: CancellationToken,
 ) -> Result<(), ToolInvokeError> {
+    let policy = ToolRetryPolicy {
+        on_error: OnToolError::Skip,
+    };
     registry
-        .register(Arc::new(ComputerActionTool::new(
-            Arc::clone(&vm),
-            screenshots,
-            Arc::clone(&callbacks),
-            cancel.clone(),
-        )))
+        .register_with_policy(
+            Arc::new(ComputerActionTool::new(
+                Arc::clone(&vm),
+                screenshots,
+                Arc::clone(&callbacks),
+                cancel.clone(),
+            )),
+            policy.clone(),
+        )
         .await?;
     registry
-        .register(Arc::new(RequestHumanTakeoverTool::new(
-            vm, approval, callbacks, cancel,
-        )))
+        .register_with_policy(
+            Arc::new(RequestHumanTakeoverTool::new(
+                vm, approval, callbacks, cancel,
+            )),
+            policy,
+        )
         .await?;
     Ok(())
 }

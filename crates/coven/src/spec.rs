@@ -519,6 +519,8 @@ pub enum BotTurnEvent {
     ToolCallStarted {
         /// Target bot ID.
         bot_id: BotId,
+        /// Stable invocation ID pairing start and finish events.
+        call_id: String,
         /// Invoked tool name.
         tool_name: String,
         /// Preview of JSON arguments.
@@ -528,6 +530,8 @@ pub enum BotTurnEvent {
     ToolCallFinished {
         /// Target bot ID.
         bot_id: BotId,
+        /// Stable invocation ID pairing start and finish events.
+        call_id: String,
         /// Invoked tool name.
         tool_name: String,
         /// Whether execution succeeded.

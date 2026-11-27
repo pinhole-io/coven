@@ -10,8 +10,8 @@ use std::time::Duration;
 // external crates
 use async_trait::async_trait;
 use charlotte::host::{
-    CredentialScope, GatedCharlotteTool, HostApproval, HostApprovalRequest, SELECTED_TOOLS,
-    charlotte_retry_policy, resolve_scoped_credential,
+    CredentialScope, GatedCharlotteTool, HostApproval, HostApprovalRequest, charlotte_retry_policy,
+    resolve_scoped_credential,
 };
 use charlotte::{
     BrowserConfig, BrowserHandle, CharlotteTool, CharlotteToolLimits, CharlotteToolSet,
@@ -30,8 +30,14 @@ use crate::approval::{ApprovalDecision, ApprovalSink, ToolApprovalRequest};
 use crate::error::CovenToolsError;
 use crate::lease::VmSessionProvider;
 
-/// Registered browser DOM tool names exposed on `Browser` and `Hybrid` bots.
-pub const BROWSER_DOM_TOOL_NAMES: &[&str] = &["web_search", "fetch", "agentic_crawl"];
+/// Registered VM-backed browser DOM tool names exposed on `Browser` and `Hybrid` bots.
+///
+/// Host-side `fetch` is intentionally excluded so all outbound web traffic stays inside the
+/// isolated microVM Chromium browser and its per-VM `netns` egress boundary.
+pub const BROWSER_DOM_TOOL_NAMES: &[&str] = &["web_search", "agentic_crawl"];
+
+const COVEN_BROWSER_TOOLS: &[CharlotteTool] =
+    &[CharlotteTool::WebSearch, CharlotteTool::AgenticCrawl];
 
 /// Adapter bridging [`ApprovalSink`] to [`charlotte::host::HostApproval`].
 pub struct CharlotteApprovalAdapter {
@@ -178,7 +184,7 @@ impl LazyCharlotteConnection {
             &self.search_config,
             &self.http,
             Some(Arc::clone(&self.runtime)),
-            SELECTED_TOOLS,
+            COVEN_BROWSER_TOOLS,
             self.limits.clone(),
         )?;
         let tool_set = Arc::new(built);
@@ -223,14 +229,15 @@ impl Tool for LazyCharlotteTool {
     }
 }
 
-/// Builds gated Charlotte DOM tools (`web_search`, `fetch`, `agentic_crawl`) that lazily attach over CDP
-/// to the guest Chromium instance (`BrowserConfig::default().with_default_context(true)`).
+/// Builds gated VM-backed Charlotte DOM tools (`web_search`, `agentic_crawl`) that lazily attach
+/// over CDP to the guest Chromium instance (`BrowserConfig::default().with_default_context(true)`).
 pub fn build_browser_dom_tools(
     config: BrowserToolsConfig,
 ) -> Result<Vec<Arc<dyn Tool>>, ToolInvokeError> {
     let scope = CredentialScope::from_aliases(&config.credential_aliases);
-    let specs = charlotte_tool_specs(SELECTED_TOOLS, &config.limits)?;
-    let browser_config = BrowserConfig::default().with_default_context(true);
+    let specs = charlotte_tool_specs(COVEN_BROWSER_TOOLS, &config.limits)?;
+    let mut browser_config = BrowserConfig::default().with_default_context(true);
+    browser_config.web_search_cooldown = config.search_config.web_search_cooldown;
 
     let runtime: Arc<dyn ToolRuntimeContext> = Arc::new(CovenCharlotteRuntime {
         lockbox: config.lockbox.clone(),
@@ -252,8 +259,8 @@ pub fn build_browser_dom_tools(
     let approval_adapter: Arc<dyn HostApproval> =
         Arc::new(CharlotteApprovalAdapter::new(config.approval));
 
-    let mut out = Vec::with_capacity(SELECTED_TOOLS.len());
-    for (tool_id, spec) in SELECTED_TOOLS.iter().copied().zip(specs) {
+    let mut out = Vec::with_capacity(COVEN_BROWSER_TOOLS.len());
+    for (tool_id, spec) in COVEN_BROWSER_TOOLS.iter().copied().zip(specs) {
         let lazy_inner: Arc<dyn Tool> = Arc::new(LazyCharlotteTool {
             id: tool_id,
             spec,
@@ -271,7 +278,7 @@ pub fn build_browser_dom_tools(
     Ok(out)
 }
 
-/// Registers the gated Charlotte DOM tools (`web_search`, `fetch`, `agentic_crawl`) onto `registry`.
+/// Registers the gated VM-backed Charlotte DOM tools (`web_search`, `agentic_crawl`) onto `registry`.
 pub async fn register_browser_dom_tools(
     registry: &ToolRegistry,
     config: BrowserToolsConfig,

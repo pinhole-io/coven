@@ -15,7 +15,9 @@ use flate2::write::GzEncoder;
 use kevin::{ErrorCode, ExecCommand, Session};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use superglue::tools::{Tool, ToolContextPolicy, ToolInvokeError, ToolRegistry, ToolSpec};
+use superglue::tools::{
+    OnToolError, Tool, ToolContextPolicy, ToolInvokeError, ToolRegistry, ToolRetryPolicy, ToolSpec,
+};
 use tokio::process::Command;
 
 // local crate
@@ -1842,46 +1844,73 @@ pub async fn register_coding_tools(
     registry: &ToolRegistry,
     config: CodingToolsConfig,
 ) -> std::result::Result<(), ToolInvokeError> {
+    let policy = ToolRetryPolicy {
+        on_error: OnToolError::Skip,
+    };
     registry
-        .register(Arc::new(VmReadTool::new(Arc::clone(&config.vm))))
+        .register_with_policy(
+            Arc::new(VmReadTool::new(Arc::clone(&config.vm))),
+            policy.clone(),
+        )
         .await?;
     registry
-        .register(Arc::new(VmWriteTool::new(
-            Arc::clone(&config.vm),
-            Arc::clone(&config.approval),
-        )))
+        .register_with_policy(
+            Arc::new(VmWriteTool::new(
+                Arc::clone(&config.vm),
+                Arc::clone(&config.approval),
+            )),
+            policy.clone(),
+        )
         .await?;
     registry
-        .register(Arc::new(VmApplyPatchTool::new(
-            Arc::clone(&config.vm),
-            Arc::clone(&config.approval),
-        )))
+        .register_with_policy(
+            Arc::new(VmApplyPatchTool::new(
+                Arc::clone(&config.vm),
+                Arc::clone(&config.approval),
+            )),
+            policy.clone(),
+        )
         .await?;
     registry
-        .register(Arc::new(VmLsTool::new(Arc::clone(&config.vm))))
+        .register_with_policy(
+            Arc::new(VmLsTool::new(Arc::clone(&config.vm))),
+            policy.clone(),
+        )
         .await?;
     registry
-        .register(Arc::new(VmGrepTool::new(Arc::clone(&config.vm))))
+        .register_with_policy(
+            Arc::new(VmGrepTool::new(Arc::clone(&config.vm))),
+            policy.clone(),
+        )
         .await?;
     registry
-        .register(Arc::new(VmExecTool::new(
-            Arc::clone(&config.vm),
-            Arc::clone(&config.approval),
-        )))
+        .register_with_policy(
+            Arc::new(VmExecTool::new(
+                Arc::clone(&config.vm),
+                Arc::clone(&config.approval),
+            )),
+            policy.clone(),
+        )
         .await?;
     registry
-        .register(Arc::new(VmStageWorktreeTool::new(
-            Arc::clone(&config.vm),
-            Arc::clone(&config.approval),
-            config.host_worktree_dir.clone(),
-        )))
+        .register_with_policy(
+            Arc::new(VmStageWorktreeTool::new(
+                Arc::clone(&config.vm),
+                Arc::clone(&config.approval),
+                config.host_worktree_dir.clone(),
+            )),
+            policy.clone(),
+        )
         .await?;
     registry
-        .register(Arc::new(VmExportDiffTool::new(
-            config.vm,
-            config.approval,
-            config.host_worktree_dir,
-        )))
+        .register_with_policy(
+            Arc::new(VmExportDiffTool::new(
+                config.vm,
+                config.approval,
+                config.host_worktree_dir,
+            )),
+            policy,
+        )
         .await?;
     Ok(())
 }

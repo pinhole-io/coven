@@ -8,7 +8,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use superglue::tools::{Tool, ToolContextPolicy, ToolInvokeError, ToolRegistry, ToolSpec};
+use superglue::tools::{
+    OnToolError, Tool, ToolContextPolicy, ToolInvokeError, ToolRegistry, ToolRetryPolicy, ToolSpec,
+};
 
 // local crate
 use crate::approval::BotHostCallbacks;
@@ -289,11 +291,14 @@ pub async fn register_autonomy_tools(
     sleep_slot: SleepSlot,
     callbacks: Arc<dyn BotHostCallbacks>,
 ) -> Result<(), ToolInvokeError> {
+    let policy = ToolRetryPolicy {
+        on_error: OnToolError::Skip,
+    };
     registry
-        .register(Arc::new(BotSleepTool::new(sleep_slot)))
+        .register_with_policy(Arc::new(BotSleepTool::new(sleep_slot)), policy.clone())
         .await?;
     registry
-        .register(Arc::new(AskUserTool::new(callbacks)))
+        .register_with_policy(Arc::new(AskUserTool::new(callbacks)), policy)
         .await?;
     Ok(())
 }

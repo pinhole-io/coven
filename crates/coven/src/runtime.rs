@@ -8,7 +8,7 @@
 use std::sync::Arc;
 
 // external crates
-use charlotte::host::{CredentialScope, ready_prompt};
+use charlotte::host::CredentialScope;
 use jig::control::WorkflowSpec;
 use jig::{
     AgentSpec, Budget, CoordinationSource, DoneCheck, EngineDriver, RoundBudget, StaticDriver,
@@ -58,7 +58,6 @@ const CODING_UNATTENDED_TOOLS: &[&str] = &[
 
 const BROWSER_ATTENDED_TOOLS: &[&str] = &[
     "web_search",
-    "fetch",
     "agentic_crawl",
     "computer_action",
     "request_human_takeover",
@@ -68,7 +67,6 @@ const BROWSER_ATTENDED_TOOLS: &[&str] = &[
 
 const BROWSER_UNATTENDED_TOOLS: &[&str] = &[
     "web_search",
-    "fetch",
     "agentic_crawl",
     "computer_action",
     "bot_sleep",
@@ -84,7 +82,6 @@ const HYBRID_ATTENDED_TOOLS: &[&str] = &[
     "vm_stage_worktree",
     "vm_export_diff",
     "web_search",
-    "fetch",
     "agentic_crawl",
     "computer_action",
     "request_human_takeover",
@@ -102,19 +99,13 @@ const HYBRID_UNATTENDED_TOOLS: &[&str] = &[
     "vm_stage_worktree",
     "vm_export_diff",
     "web_search",
-    "fetch",
     "agentic_crawl",
     "computer_action",
     "bot_sleep",
 ];
 
-const BROWSER_DOM_LANE_ALLOWLIST: &[&str] = &[
-    "web_search",
-    "fetch",
-    "agentic_crawl",
-    "bot_sleep",
-    "ask_user",
-];
+const BROWSER_DOM_LANE_ALLOWLIST: &[&str] =
+    &["web_search", "agentic_crawl", "bot_sleep", "ask_user"];
 
 const DESKTOP_PIXEL_LANE_ALLOWLIST: &[&str] = &[
     "computer_action",
@@ -124,7 +115,7 @@ const DESKTOP_PIXEL_LANE_ALLOWLIST: &[&str] = &[
 ];
 
 const CODING_DRIVERS: &[&str] = &[CODE_VM_LANE_ID, ANSWER_LANE_ID];
-const BROWSER_DRIVERS: &[&str] = &[DESKTOP_PIXEL_LANE_ID, BROWSER_DOM_LANE_ID, ANSWER_LANE_ID];
+const BROWSER_DRIVERS: &[&str] = &[BROWSER_DOM_LANE_ID, DESKTOP_PIXEL_LANE_ID, ANSWER_LANE_ID];
 const HYBRID_DRIVERS: &[&str] = &[
     CODE_VM_LANE_ID,
     BROWSER_DOM_LANE_ID,
@@ -158,7 +149,7 @@ pub static CODING_AGENT_SPEC: AgentSpec = AgentSpec {
 /// Static `jig` [`AgentSpec`] for [`VmMode::Browser`] bots.
 pub static BROWSER_AGENT_SPEC: AgentSpec = AgentSpec {
     id: "coven-browser",
-    prompt: "You are an autonomous Coven browser and desktop bot operating an isolated graphical Linux microVM. Prefer web_search, fetch, and agentic_crawl for structured web reading, computer_action for graphical desktop interaction, and request_human_takeover when human authentication or 2FA is required.",
+    prompt: "You are an autonomous Coven browser and desktop bot operating an isolated graphical Linux microVM. Use web_search and agentic_crawl to search and read pages inside the VM Chromium browser, computer_action for graphical desktop interaction or when a site blocks automated search, and request_human_takeover when human authentication or 2FA is required.",
     instructions: "",
     tools: ToolPolicy {
         single_attended: ToolSet::Only(BROWSER_ATTENDED_TOOLS),
@@ -228,7 +219,7 @@ pub fn build_multi_lane_drivers(max_rounds: u32) -> Vec<Arc<dyn EngineDriver>> {
         }),
         Arc::new(StaticDriver {
             id: BROWSER_DOM_LANE_ID,
-            chooser_line: "Search the web, fetch pages, or run DOM-level agentic_crawl in Chromium.",
+            chooser_line: "Search the web or read pages in the VM Chromium browser using web_search and agentic_crawl.",
             budget: Budget::research(),
             task: Some(TaskType::Research),
             allowlist: BROWSER_DOM_LANE_ALLOWLIST,
@@ -296,7 +287,7 @@ pub fn build_coven_workflows(max_rounds: u32) -> WorkflowRegistry {
         ),
         (
             "coven/browser-dom",
-            "Search public web results, fetch Markdown pages, or run DOM agentic_crawl.",
+            "Search the web or read pages in the VM Chromium browser using web_search and agentic_crawl.",
             BROWSER_DOM_LANE_ID,
             TaskType::Research,
             rounds,
@@ -344,11 +335,11 @@ pub fn build_volatile_blocks(
 ) -> Vec<String> {
     let mut blocks = Vec::new();
     if !spec.system_prompt.trim().is_empty() {
-        blocks.push(spec.system_prompt.trim().to_owned());
+        blocks.push(format!("## Bot role\n{}", spec.system_prompt.trim()));
     }
     if spec.vm_mode.supports_browser_desktop() {
         let scope = CredentialScope::from_aliases(&spec.credential_aliases);
-        blocks.push(ready_prompt(lockbox, &scope));
+        blocks.push(build_vm_browser_prompt(lockbox, &scope));
     }
     if unattended {
         blocks.push(
@@ -360,4 +351,70 @@ pub fn build_volatile_blocks(
         blocks.push(mem_md.to_owned());
     }
     blocks
+}
+
+const VM_BROWSER_PROMPT: &str = "\
+## VM browser and desktop tools
+- All browsing runs inside your isolated microVM Chromium browser and X11 desktop.
+- Use `web_search` to search the web and return result snippets. Call `web_search` one query at a time and inspect the results before deciding whether another search is needed.
+- Use `agentic_crawl` to open and read a direct page URL, follow links, fill forms, or complete a workflow in the VM Chromium browser.
+- Do not pass a search-engine results page as the `agentic_crawl` seed URL.
+- When using `computer_action`, scroll in small steps (2 to 4 wheel notches or ~300 px) and inspect the returned screenshot before deciding the next action.
+- Do not put secrets in a search query, URL, goal, or extraction schema.
+- Put non-secret form values in `agentic_crawl.inputs`, and use a listed `credential` profile alias for passwords or other secrets.";
+
+fn build_vm_browser_prompt(lockbox: Option<&Lockbox>, scope: &CredentialScope) -> String {
+    let mut prompt = VM_BROWSER_PROMPT.to_owned();
+    let Some(lockbox) = lockbox else {
+        return prompt;
+    };
+    let aliases: Vec<_> = lockbox
+        .aliases()
+        .into_iter()
+        .filter(|summary| !summary.origins.is_empty() && scope.allows(summary.alias.as_str()))
+        .collect();
+    if aliases.is_empty() {
+        return prompt;
+    }
+    prompt.push_str("\n- Available credential profiles:");
+    for summary in aliases {
+        prompt.push_str("\n  - `");
+        prompt.push_str(summary.alias.as_str());
+        prompt.push_str("`: ");
+        for (index, origin) in summary.origins.iter().enumerate() {
+            if index > 0 {
+                prompt.push_str(", ");
+            }
+            prompt.push_str(origin.as_str());
+        }
+    }
+    prompt
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn browser_lanes_exclude_host_fetch_and_separate_dom_from_pixel() {
+        assert!(!BROWSER_ATTENDED_TOOLS.contains(&"fetch"));
+        assert!(!BROWSER_UNATTENDED_TOOLS.contains(&"fetch"));
+        assert!(!HYBRID_ATTENDED_TOOLS.contains(&"fetch"));
+        assert!(!HYBRID_UNATTENDED_TOOLS.contains(&"fetch"));
+        assert!(!BROWSER_DOM_LANE_ALLOWLIST.contains(&"fetch"));
+        assert!(BROWSER_DOM_LANE_ALLOWLIST.contains(&"web_search"));
+        assert!(BROWSER_DOM_LANE_ALLOWLIST.contains(&"agentic_crawl"));
+        assert!(!BROWSER_DOM_LANE_ALLOWLIST.contains(&"computer_action"));
+        assert!(DESKTOP_PIXEL_LANE_ALLOWLIST.contains(&"computer_action"));
+        assert!(!DESKTOP_PIXEL_LANE_ALLOWLIST.contains(&"web_search"));
+    }
+
+    #[test]
+    fn vm_browser_prompt_omits_fetch() {
+        let prompt = build_vm_browser_prompt(None, &CredentialScope::none());
+        assert!(!prompt.contains("`fetch`"));
+        assert!(prompt.contains("`web_search`"));
+        assert!(prompt.contains("`agentic_crawl`"));
+        assert!(prompt.contains("`computer_action`"));
+    }
 }

@@ -9,7 +9,7 @@ use std::time::Duration;
 
 // external crates
 use async_trait::async_trait;
-use charlotte::{CharlotteToolLimits, SearchConfig, ToolLlmContext};
+use charlotte::{CharlotteToolLimits, ToolLlmContext, search_config_from_env};
 use coven_tools::{
     ApprovalDecision, ApprovalSink, AutoApproveSink, BotHostCallbacks, BrowserToolsConfig,
     CodingToolsConfig, DEFAULT_KEEP_LATEST_SCREENSHOTS, ExportDiffSummary, ScreenshotQueue,
@@ -539,7 +539,7 @@ impl BotRoster {
                     credential_aliases: spec.credential_aliases.clone(),
                     llm_context: Some(llm_ctx),
                     cancel: cancel.clone(),
-                    search_config: SearchConfig::default(),
+                    search_config: search_config_from_env().unwrap_or_default(),
                     limits: CharlotteToolLimits::default(),
                 },
             )
@@ -663,6 +663,7 @@ impl BotRoster {
                     ToolPoint::Call => {
                         let _ = event_tx.send(BotTurnEvent::ToolCallStarted {
                             bot_id: stream_bot_id.clone(),
+                            call_id: tool_piece.call_id,
                             tool_name: tool_piece.name,
                             arguments: tool_piece.arguments,
                         });
@@ -682,6 +683,7 @@ impl BotRoster {
                         });
                         let _ = event_tx.send(BotTurnEvent::ToolCallFinished {
                             bot_id: stream_bot_id.clone(),
+                            call_id: tool_piece.call_id,
                             tool_name: tool_piece.name,
                             ok,
                             result: tool_piece.result,
