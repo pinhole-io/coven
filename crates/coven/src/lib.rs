@@ -4,6 +4,7 @@
 #![warn(missing_docs)]
 
 pub mod error;
+pub mod models;
 pub mod roster;
 pub mod runtime;
 pub mod spec;
@@ -18,6 +19,12 @@ pub use coven_tools::{
     scrub_transcript_images_for_storage, stage_host_directory,
 };
 pub use error::{CovenError, Result};
+pub use models::{
+    DEFAULT_MODEL, DEFAULT_THINKING, MAX_CATALOG_MODELS, allowed_gateway_url,
+    default_base_url_from_env, fetch_model_catalog, gateway_route_from_env, is_embedding_model,
+    is_valid_model_id, parse_model_catalog_body, provider_credentials_from_env,
+    thinking_levels_for_model,
+};
 pub use roster::{
     BotRoster, BotRosterConfig, BotTurnOutcome, BotTurnRequest, COVEN_PORQUE_NAMESPACE,
     DEFAULT_THREAD_ID, porque_session_uuid,

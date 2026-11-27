@@ -72,8 +72,8 @@ pub struct BotRosterConfig {
 impl Default for BotRosterConfig {
     fn default() -> Self {
         Self {
-            default_model: "gpt-5.4-mini".to_owned(),
-            default_thinking: "none".to_owned(),
+            default_model: crate::models::DEFAULT_MODEL.to_owned(),
+            default_thinking: crate::models::DEFAULT_THINKING.to_owned(),
             max_tool_rounds: 16,
             long_sleep_threshold_secs: 300,
             force_sole_driver: false,
@@ -152,12 +152,13 @@ pub struct BotRoster {
 
 impl BotRoster {
     /// Constructs a new [`BotRoster`] backed by `store` and `vm_manager`, loading default
-    /// `ProviderCredentials::from_env()` and configuring `SuperGlueCompleter` in `ApiMode::ChatCompletions`.
+    /// gateway-aware provider credentials from the environment and configuring
+    /// `SuperGlueCompleter` in `ApiMode::ChatCompletions`.
     pub fn new(store: BotStore, vm_manager: Arc<VmLeaseManager>) -> Result<Self> {
         let http = HttpClient::new(ClientConfig::default())
             .map_err(|err| CovenError::Turn(sanitize_error_message(&err.to_string())))?;
-        let base_url = "https://api.openai.com".to_owned();
-        let creds = ProviderCredentials::from_env();
+        let base_url = crate::models::default_base_url_from_env();
+        let creds = crate::models::provider_credentials_from_env();
         let completer = SuperGlueCompleter::from_client(http.clone())
             .with_mode(ApiMode::ChatCompletions)
             .with_base_url(base_url.clone());
