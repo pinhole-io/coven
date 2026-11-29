@@ -35,7 +35,8 @@ const MAX_SEARCH_QUERY_CHARS: usize = 2_000;
 
 const BOT_WEB_SEARCH_DESCRIPTION: &str = "\
 Run a multi-engine web search via SearXNG, or DuckDuckGo HTML when CHARLOTTE_SEARCH_BACKEND=browser. \
-Returns { title, url, snippet } rows for URL discovery only. \
+Returns { title, url, snippet } rows for URL discovery only when no site or URL is known. \
+Skip web_search and call `agentic_crawl` directly whenever the user already specifies a site, domain, or URL (for example `youtube.com`). \
 Do NOT answer live, dynamic, or detailed questions from search snippets alone, and do NOT repeat web_search to scrape a page; \
 open a promising result URL with `agentic_crawl` to view and walk the actual page inside the VM Chromium browser. \
 `site:` is a host plus the topic (`site:example.com topic`). Do not put a path after the host.";
@@ -43,7 +44,7 @@ open a promising result URL with `agentic_crawl` to view and walk the actual pag
 const BOT_AGENTIC_CRAWL_DESCRIPTION: &str = "\
 Required tool for viewing, reading, clicking, typing, scrolling, and walking web pages inside the isolated VM Chromium browser. \
 System One picks every click, type, follow, back, scroll, and stop on the live page. \
-Start from a direct content URL (for example from `web_search`); do not pass a search-engine results page as `seed_url`. \
+Start directly from the site or content URL (for example `https://www.youtube.com/` when the user names a site, or a result URL from `web_search` when the site is unknown); do not pass a search-engine results page as `seed_url`. \
 Pass non-secret form values in `inputs` (named fields) and use `credential` for passwords or other secrets. \
 Do not put secrets in `goal`.";
 
@@ -578,6 +579,7 @@ password = "gh-pass"
         assert_eq!(search_spec.name, "web_search");
         let search_desc = search_spec.description.as_deref().unwrap_or_default();
         assert!(search_desc.contains("agentic_crawl"));
+        assert!(search_desc.contains("Skip web_search"));
         assert!(!search_desc.contains("fetch"));
 
         let crawl_spec = tools[1].spec();

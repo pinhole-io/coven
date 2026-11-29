@@ -143,7 +143,7 @@ pub static CODING_AGENT_SPEC: AgentSpec = AgentSpec {
 /// Static `jig` [`AgentSpec`] for [`VmMode::Browser`] bots.
 pub static BROWSER_AGENT_SPEC: AgentSpec = AgentSpec {
     id: "coven-browser",
-    prompt: "You are an autonomous Coven browser bot operating an isolated microVM Chromium browser. Use web_search only to discover URLs, and always use agentic_crawl to view, read, click, type, scroll, and walk web pages inside the VM Chromium browser. Use request_human_takeover when human authentication or 2FA is required.",
+    prompt: "You are an autonomous Coven browser bot operating an isolated microVM Chromium browser. When the user specifies a site, domain, or URL, skip web_search and call agentic_crawl directly; use web_search only when you need to discover an unknown URL. Always use agentic_crawl to view, read, click, type, scroll, and walk web pages inside the VM Chromium browser. Use request_human_takeover when human authentication or 2FA is required.",
     instructions: "",
     tools: ToolPolicy {
         single_attended: ToolSet::Only(BROWSER_ATTENDED_TOOLS),
@@ -166,7 +166,7 @@ pub static BROWSER_AGENT_SPEC: AgentSpec = AgentSpec {
 /// Static `jig` [`AgentSpec`] for [`VmMode::Hybrid`] bots.
 pub static HYBRID_AGENT_SPEC: AgentSpec = AgentSpec {
     id: "coven-hybrid",
-    prompt: "You are an autonomous Coven workstation bot operating an isolated Linux microVM with /workspace coding tools, a VM Chromium browser, and a graphical X11 desktop. Use web_search to discover URLs, always use agentic_crawl to view and walk web pages inside the VM Chromium browser, use computer_action only for non-browser graphical desktop apps, never expose secrets in plain text, and use bot_sleep when scheduling follow-ups.",
+    prompt: "You are an autonomous Coven workstation bot operating an isolated Linux microVM with /workspace coding tools, a VM Chromium browser, and a graphical X11 desktop. When the user specifies a site, domain, or URL, skip web_search and call agentic_crawl directly; use web_search only when you need to discover an unknown URL. Always use agentic_crawl to view and walk web pages inside the VM Chromium browser, use computer_action only for non-browser graphical desktop apps, never expose secrets in plain text, and use bot_sleep when scheduling follow-ups.",
     instructions: "",
     tools: ToolPolicy {
         single_attended: ToolSet::Only(HYBRID_ATTENDED_TOOLS),
@@ -337,7 +337,8 @@ pub fn build_volatile_blocks(
 const VM_BROWSER_PROMPT: &str = "\
 ## VM browser tools
 - All web browsing runs inside your isolated microVM Chromium browser.
-- Use `web_search` only to search the web and discover candidate URLs. Call `web_search` one query at a time and inspect the results.
+- When the user specifies a site, domain, or URL (for example `youtube.com`), skip `web_search` and call `agentic_crawl` directly with that site's URL as `seed_url`.
+- Use `web_search` only when you do not know which site or URL to open and need to discover candidate URLs. Call `web_search` one query at a time and inspect the results.
 - Always use `agentic_crawl` to view, read, click, type, scroll, and walk web pages inside the VM Chromium browser. Do NOT answer live, dynamic, or page-specific questions from `web_search` snippets alone, and do NOT repeat `web_search` instead of opening a page with `agentic_crawl`.
 - Do not pass a search-engine results page as the `agentic_crawl` `seed_url`.
 - Do not put secrets in a search query, URL, goal, or extraction schema.
@@ -413,6 +414,7 @@ mod tests {
         assert!(!browser_prompt.contains("`fetch`"));
         assert!(browser_prompt.contains("`web_search`"));
         assert!(browser_prompt.contains("`agentic_crawl`"));
+        assert!(browser_prompt.contains("skip `web_search`"));
         assert!(!browser_prompt.contains("`computer_action`"));
 
         let hybrid_prompt = build_vm_browser_prompt(None, &CredentialScope::none(), true);
