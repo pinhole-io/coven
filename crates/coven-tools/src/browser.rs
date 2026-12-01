@@ -167,7 +167,9 @@ struct LazyCharlotteConnection {
 }
 
 impl LazyCharlotteConnection {
-    async fn resolve_connected(&self) -> Result<(BrowserHandle, Arc<CharlotteToolSet>), ToolInvokeError> {
+    async fn resolve_connected(
+        &self,
+    ) -> Result<(BrowserHandle, Arc<CharlotteToolSet>), ToolInvokeError> {
         let session = self
             .vm
             .ensure_session()

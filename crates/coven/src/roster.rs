@@ -16,8 +16,8 @@ use coven_tools::{
     SleepDirective, SleepSlot, StageSummary, TakeoverNotice, ToolApprovalRequest,
     UnattendedCallbacks, export_guest_diff_to_worktree, export_guest_diff_to_worktree_with_message,
     prune_inline_screenshots, register_autonomy_tools, register_browser_dom_tools,
-    register_coding_tools, register_desktop_tools, register_takeover_tool,
-    sanitize_error_message, stage_host_directory,
+    register_coding_tools, register_desktop_tools, register_takeover_tool, sanitize_error_message,
+    stage_host_directory,
 };
 use jig::{
     AgentRunner, ApiMode, StreamPiece, SuperGlueCompleter, ToolPoint, TurnError, TurnInput,
