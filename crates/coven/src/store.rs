@@ -486,6 +486,21 @@ impl BotStore {
         .await
     }
 
+    /// Deletes every saved message for one bot thread. The bot row stays.
+    pub async fn clear_thread(&self, bot_id: &BotId, thread_id: &str) -> Result<()> {
+        let id = bot_id.clone();
+        let thread = thread_id.to_owned();
+        self.run_db(move |conn| {
+            conn.execute(
+                "DELETE FROM bot_messages WHERE bot_id = ?1 AND thread_id = ?2",
+                params![id.as_str(), thread],
+            )
+            .map_err(|err| CovenError::Database(err.to_string()))?;
+            Ok(())
+        })
+        .await
+    }
+
     /// Loads UI-friendly [`TranscriptEntry`] rows for `(bot_id, thread_id)` in chronological order.
     pub async fn load_thread_entries(
         &self,
@@ -963,6 +978,41 @@ mod tests {
         assert_eq!(store.get_bot(&takeover).await?.presence, BotPresence::Idle);
         assert_eq!(store.get_bot(&sleeping).await?.presence, sleep_presence);
         assert_eq!(store.get_bot(&errored).await?.presence, err_presence);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn clear_thread_drops_saved_messages() -> std::result::Result<(), Box<dyn std::error::Error>>
+    {
+        let tmp = tempfile::tempdir()?;
+        let store = BotStore::open(tmp.path().join("coven.sqlite")).await?;
+        let bot_id = BotId::new("sample")?;
+        let spec = BotSpec::new(bot_id.clone(), "Sample", VmMode::Browser);
+        store.create_bot(&spec).await?;
+        store
+            .save_turn_transcript(
+                &bot_id,
+                "main",
+                "Sample",
+                &[TranscriptEntry {
+                    role: TranscriptRole::User,
+                    content: "hi".to_owned(),
+                    tool_name: None,
+                    tool_ok: None,
+                    created_at_unix: 1,
+                }],
+                &[ChatMessage::text("user", "hi")],
+            )
+            .await?;
+        assert_eq!(store.load_thread_entries(&bot_id, "main").await?.len(), 1);
+        store.clear_thread(&bot_id, "main").await?;
+        assert!(store.load_thread_entries(&bot_id, "main").await?.is_empty());
+        assert!(
+            store
+                .load_thread_transcript(&bot_id, "main")
+                .await?
+                .is_empty()
+        );
         Ok(())
     }
 }
