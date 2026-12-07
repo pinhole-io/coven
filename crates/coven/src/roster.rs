@@ -148,6 +148,8 @@ pub struct BotRoster {
     config: BotRosterConfig,
     active_cancels: Mutex<HashMap<BotId, CancellationToken>>,
     live_transcripts: Mutex<HashMap<(BotId, String), Vec<ChatMessage>>>,
+    /// Engineering loop for the live transcript. This map is not the user history.
+    live_loops: Mutex<HashMap<(BotId, String), serde_json::Value>>,
     event_tx: broadcast::Sender<BotTurnEvent>,
 }
 
@@ -180,6 +182,7 @@ impl BotRoster {
             config: BotRosterConfig::default(),
             active_cancels: Mutex::new(HashMap::new()),
             live_transcripts: Mutex::new(HashMap::new()),
+            live_loops: Mutex::new(HashMap::new()),
             event_tx,
         })
     }
@@ -461,6 +464,12 @@ impl BotRoster {
         };
         prune_inline_screenshots(&mut prior_transcript, DEFAULT_KEEP_LATEST_SCREENSHOTS);
         let prior_history = turn_messages_from_transcript(&prior_transcript);
+        let prior_loop = self
+            .live_loops
+            .lock()
+            .await
+            .get(&(bot_id.clone(), thread_id.to_owned()))
+            .cloned();
 
         let sleep_slot = SleepSlot::new();
         let screenshots = ScreenshotQueue::new();
@@ -658,6 +667,7 @@ impl BotRoster {
                 thinking: &thinking,
                 temperature: None,
                 steering: Some(screenshots.round_boundary(DEFAULT_KEEP_LATEST_SCREENSHOTS)),
+                loop_state: prior_loop,
             },
             |piece| match piece {
                 StreamPiece::Text(delta) => {
@@ -738,6 +748,10 @@ impl BotRoster {
         self.live_transcripts.lock().await.insert(
             (bot_id.clone(), thread_id.to_owned()),
             live_transcript.clone(),
+        );
+        self.live_loops.lock().await.insert(
+            (bot_id.clone(), thread_id.to_owned()),
+            run_outcome.loop_state,
         );
 
         if let (Some(porque_state), Some(pkt)) = (&self.porque, porque_packet.as_ref()) {
