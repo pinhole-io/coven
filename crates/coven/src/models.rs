@@ -167,7 +167,7 @@ pub async fn fetch_model_catalog(
     override_base_url: Option<&str>,
     override_api_key: Option<&str>,
 ) -> std::result::Result<Vec<String>, String> {
-    let (url, token) = resolve_catalog_endpoint(override_base_url, override_api_key)?;
+    let (url, token, kind) = resolve_catalog_endpoint(override_base_url, override_api_key)?;
     if !allowed_gateway_url(&url) {
         return Err("model catalog URL is not allowed".to_owned());
     }
@@ -195,17 +195,28 @@ pub async fn fetch_model_catalog(
     };
     let body: Value = serde_json::from_slice(&bytes)
         .map_err(|_| "model catalog returned invalid JSON".to_owned())?;
-    let models = parse_model_catalog_body(&body)?;
+    let mut models = parse_model_catalog_body(&body)?;
+    if kind == CatalogKind::OpenAi {
+        models = qualify_openai_ids(models);
+    }
     if !models.is_empty() {
         store_cached_catalog(&url, &models);
     }
     Ok(models)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CatalogKind {
+    /// Ids already use `provider:model`.
+    AsIs,
+    /// OpenAI's own list returns the bare model id.
+    OpenAi,
+}
+
 fn resolve_catalog_endpoint(
     override_base_url: Option<&str>,
     override_api_key: Option<&str>,
-) -> std::result::Result<(String, Option<String>), String> {
+) -> std::result::Result<(String, Option<String>, CatalogKind), String> {
     if let Some(base) = override_base_url
         .map(str::trim)
         .filter(|val| !val.is_empty())
@@ -216,7 +227,7 @@ fn resolve_catalog_endpoint(
             .map(str::to_owned)
             .or_else(|| env_non_empty("OPENAI_API_KEY"))
             .or_else(|| env_non_empty(GATEWAY_KEY_ENV));
-        return Ok((join_models_path(base), token));
+        return Ok((join_models_path(base), token, CatalogKind::AsIs));
     }
 
     if let Some(key) = env_non_empty(GATEWAY_KEY_ENV) {
@@ -229,7 +240,7 @@ fn resolve_catalog_endpoint(
         } else {
             DEFAULT_GATEWAY_MODELS_URL.to_owned()
         };
-        return Ok((url, Some(key)));
+        return Ok((url, Some(key), CatalogKind::AsIs));
     }
 
     let openai_key = override_api_key
@@ -238,19 +249,44 @@ fn resolve_catalog_endpoint(
         .map(str::to_owned)
         .or_else(|| env_non_empty("OPENAI_API_KEY"));
     if let Some(base) = env_non_empty("OPENAI_BASE_URL") {
-        return Ok((join_models_path(&base), openai_key));
+        return Ok((join_models_path(&base), openai_key, CatalogKind::OpenAi));
     }
     if let Some(key) = openai_key {
-        return Ok((join_models_path(DEFAULT_OPENAI_BASE_URL), Some(key)));
+        return Ok((
+            join_models_path(DEFAULT_OPENAI_BASE_URL),
+            Some(key),
+            CatalogKind::OpenAi,
+        ));
     }
 
     if let Some(key) =
         env_non_empty("OPENROUTER_API_KEY").or_else(|| env_non_empty("OPENROUTER_GATEWAY_KEY"))
     {
-        return Ok((DEFAULT_OPENROUTER_MODELS_URL.to_owned(), Some(key)));
+        return Ok((
+            DEFAULT_OPENROUTER_MODELS_URL.to_owned(),
+            Some(key),
+            CatalogKind::AsIs,
+        ));
     }
 
     Err("no model catalog endpoint or credentials configured".to_owned())
+}
+
+/// OpenAI list entries are `gpt-6-luna`. The desk stores `openai:gpt-6-luna`.
+fn qualify_openai_ids(models: Vec<String>) -> Vec<String> {
+    let mut out = Vec::with_capacity(models.len());
+    for id in models {
+        let id = if id.contains(':') {
+            id
+        } else {
+            format!("openai:{id}")
+        };
+        if out.iter().any(|seen| seen == &id) {
+            continue;
+        }
+        out.push(id);
+    }
+    out
 }
 
 fn join_models_path(base: &str) -> String {
@@ -323,7 +359,8 @@ mod tests {
 
     use super::{
         MAX_CATALOG_MODELS, allowed_gateway_url, fetch_model_catalog, is_embedding_model,
-        join_models_path, parse_model_catalog_body, redact_token, thinking_levels_for_model,
+        join_models_path, parse_model_catalog_body, qualify_openai_ids, redact_token,
+        thinking_levels_for_model,
     };
 
     #[test]
@@ -376,6 +413,19 @@ mod tests {
         );
         assert_eq!(parsed.len(), MAX_CATALOG_MODELS);
         assert!(parsed.iter().all(|id| !is_embedding_model(id)));
+    }
+
+    #[test]
+    fn openai_catalog_ids_gain_the_provider_prefix() {
+        let qualified = qualify_openai_ids(vec![
+            "gpt-6-luna".to_string(),
+            "openai:gpt-6-luna".to_string(),
+            "gpt-4o".to_string(),
+        ]);
+        assert_eq!(
+            qualified,
+            vec!["openai:gpt-6-luna".to_string(), "openai:gpt-4o".to_string()]
+        );
     }
 
     #[test]

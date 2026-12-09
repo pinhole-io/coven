@@ -982,8 +982,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn clear_thread_drops_saved_messages() -> std::result::Result<(), Box<dyn std::error::Error>>
-    {
+    async fn clear_thread_drops_saved_messages()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
         let tmp = tempfile::tempdir()?;
         let store = BotStore::open(tmp.path().join("coven.sqlite")).await?;
         let bot_id = BotId::new("sample")?;
