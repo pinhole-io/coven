@@ -668,6 +668,7 @@ impl BotRoster {
                 temperature: None,
                 steering: Some(screenshots.round_boundary(DEFAULT_KEEP_LATEST_SCREENSHOTS)),
                 loop_state: prior_loop,
+                engineering: true,
             },
             |piece| match piece {
                 StreamPiece::Text(delta) => {
