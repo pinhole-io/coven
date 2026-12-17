@@ -96,6 +96,8 @@ pub struct BotTurnRequest {
     pub approval: Option<Arc<dyn ApprovalSink>>,
     /// Optional per-turn interactive callbacks override.
     pub callbacks: Option<Arc<dyn BotHostCallbacks>>,
+    /// Optional 0-based user-message ordinal to retry from (`0` drops all prior history).
+    pub resume_user: Option<u32>,
 }
 
 impl BotTurnRequest {
@@ -109,6 +111,7 @@ impl BotTurnRequest {
             unattended: false,
             approval: None,
             callbacks: None,
+            resume_user: None,
         }
     }
 }
@@ -412,6 +415,7 @@ impl BotRoster {
                 unattended: req.unattended,
                 approval_override: req.approval,
                 callbacks_override: req.callbacks,
+                resume_user: req.resume_user,
                 cancel,
             })
             .await;
@@ -442,9 +446,20 @@ impl BotRoster {
             unattended,
             approval_override,
             callbacks_override,
+            resume_user,
             cancel,
         } = params;
         let bot_id = spec.id.clone();
+
+        if let Some(user_index) = resume_user {
+            self.store
+                .truncate_thread_before_user(&bot_id, thread_id, user_index)
+                .await?;
+            self.live_loops
+                .lock()
+                .await
+                .remove(&(bot_id.clone(), thread_id.to_owned()));
+        }
 
         // Load prior transcript (preferring in-memory 3-screenshot sliding window; falling back to SQLite scrubbed rows).
         let mut prior_transcript = {
@@ -463,13 +478,23 @@ impl BotRoster {
             }
         };
         prune_inline_screenshots(&mut prior_transcript, DEFAULT_KEEP_LATEST_SCREENSHOTS);
+        if let Some(user_index) = resume_user {
+            truncate_chat_before_user(&mut prior_transcript, user_index);
+            self.live_transcripts.lock().await.insert(
+                (bot_id.clone(), thread_id.to_owned()),
+                prior_transcript.clone(),
+            );
+        }
         let prior_history = turn_messages_from_transcript(&prior_transcript);
-        let prior_loop = self
-            .live_loops
-            .lock()
-            .await
-            .get(&(bot_id.clone(), thread_id.to_owned()))
-            .cloned();
+        let prior_loop = if resume_user.is_some() {
+            None
+        } else {
+            self.live_loops
+                .lock()
+                .await
+                .get(&(bot_id.clone(), thread_id.to_owned()))
+                .cloned()
+        };
 
         let sleep_slot = SleepSlot::new();
         let screenshots = ScreenshotQueue::new();
@@ -669,6 +694,7 @@ impl BotRoster {
                 steering: Some(screenshots.round_boundary(DEFAULT_KEEP_LATEST_SCREENSHOTS)),
                 loop_state: prior_loop,
                 engineering: true,
+                resume_user,
             },
             |piece| match piece {
                 StreamPiece::Text(delta) => {
@@ -851,6 +877,7 @@ impl BotRoster {
                         unattended: true,
                         approval: None,
                         callbacks: None,
+                        resume_user: None,
                     })
                     .await
                 {
@@ -1104,7 +1131,23 @@ struct TurnExecParams<'a> {
     unattended: bool,
     approval_override: Option<Arc<dyn ApprovalSink>>,
     callbacks_override: Option<Arc<dyn BotHostCallbacks>>,
+    resume_user: Option<u32>,
     cancel: CancellationToken,
+}
+
+fn truncate_chat_before_user(transcript: &mut Vec<ChatMessage>, user_index: u32) {
+    let mut seen = 0u32;
+    let mut cut = transcript.len();
+    for (idx, msg) in transcript.iter().enumerate() {
+        if msg.role == "user" {
+            if seen == user_index {
+                cut = idx;
+                break;
+            }
+            seen = seen.saturating_add(1);
+        }
+    }
+    transcript.truncate(cut);
 }
 
 #[cfg(test)]

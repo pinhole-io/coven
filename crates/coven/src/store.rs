@@ -13,7 +13,9 @@ use superglue::openai::ChatMessage;
 
 // local crate
 use crate::error::{CovenError, Result};
-use crate::spec::{BotId, BotPresence, BotSpec, BotSummary, ScheduledWake, TranscriptEntry};
+use crate::spec::{
+    BotId, BotPresence, BotSpec, BotSummary, ScheduledWake, TranscriptEntry, TranscriptRole,
+};
 
 const SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS bots (
@@ -477,6 +479,105 @@ impl BotStore {
                     params![id.as_str(), thread, idx as i64, msg_json, now as i64],
                 )
                 .map_err(|err| CovenError::Database(err.to_string()))?;
+            }
+
+            tx.commit()
+                .map_err(|err| CovenError::Database(err.to_string()))?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Drops all saved UI entries and model transcript messages starting at `user_index`.
+    pub async fn truncate_thread_before_user(
+        &self,
+        bot_id: &BotId,
+        thread_id: &str,
+        user_index: u32,
+    ) -> Result<()> {
+        let id = bot_id.clone();
+        let thread = thread_id.to_owned();
+        self.run_db(move |conn| {
+            let tx = conn
+                .transaction()
+                .map_err(|err| CovenError::Database(err.to_string()))?;
+
+            let entry_ids_to_delete: Vec<i64> = {
+                let mut stmt = tx
+                    .prepare(
+                        "SELECT id, entry_json FROM bot_messages
+                         WHERE bot_id = ?1 AND thread_id = ?2 AND entry_json IS NOT NULL
+                         ORDER BY seq ASC, id ASC",
+                    )
+                    .map_err(|err| CovenError::Database(err.to_string()))?;
+                let rows = stmt
+                    .query_map(params![id.as_str(), thread], |row| {
+                        Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+                    })
+                    .map_err(|err| CovenError::Database(err.to_string()))?;
+                let mut seen = 0u32;
+                let mut cutting = false;
+                let mut drop_ids = Vec::new();
+                for row in rows {
+                    let (row_id, raw) = row.map_err(|err| CovenError::Database(err.to_string()))?;
+                    if cutting {
+                        drop_ids.push(row_id);
+                        continue;
+                    }
+                    let entry: TranscriptEntry = serde_json::from_str(&raw)?;
+                    if entry.role == TranscriptRole::User {
+                        if seen == user_index {
+                            cutting = true;
+                            drop_ids.push(row_id);
+                        } else {
+                            seen = seen.saturating_add(1);
+                        }
+                    }
+                }
+                drop_ids
+            };
+            for row_id in entry_ids_to_delete {
+                tx.execute("DELETE FROM bot_messages WHERE id = ?1", params![row_id])
+                    .map_err(|err| CovenError::Database(err.to_string()))?;
+            }
+
+            let chat_ids_to_delete: Vec<i64> = {
+                let mut stmt = tx
+                    .prepare(
+                        "SELECT id, chat_message_json FROM bot_messages
+                         WHERE bot_id = ?1 AND thread_id = ?2 AND chat_message_json IS NOT NULL
+                         ORDER BY seq ASC, id ASC",
+                    )
+                    .map_err(|err| CovenError::Database(err.to_string()))?;
+                let rows = stmt
+                    .query_map(params![id.as_str(), thread], |row| {
+                        Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+                    })
+                    .map_err(|err| CovenError::Database(err.to_string()))?;
+                let mut seen = 0u32;
+                let mut cutting = false;
+                let mut drop_ids = Vec::new();
+                for row in rows {
+                    let (row_id, raw) = row.map_err(|err| CovenError::Database(err.to_string()))?;
+                    if cutting {
+                        drop_ids.push(row_id);
+                        continue;
+                    }
+                    let msg: ChatMessage = serde_json::from_str(&raw)?;
+                    if msg.role == "user" {
+                        if seen == user_index {
+                            cutting = true;
+                            drop_ids.push(row_id);
+                        } else {
+                            seen = seen.saturating_add(1);
+                        }
+                    }
+                }
+                drop_ids
+            };
+            for row_id in chat_ids_to_delete {
+                tx.execute("DELETE FROM bot_messages WHERE id = ?1", params![row_id])
+                    .map_err(|err| CovenError::Database(err.to_string()))?;
             }
 
             tx.commit()
@@ -1006,6 +1107,106 @@ mod tests {
             .await?;
         assert_eq!(store.load_thread_entries(&bot_id, "main").await?.len(), 1);
         store.clear_thread(&bot_id, "main").await?;
+        assert!(store.load_thread_entries(&bot_id, "main").await?.is_empty());
+        assert!(
+            store
+                .load_thread_transcript(&bot_id, "main")
+                .await?
+                .is_empty()
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn truncate_thread_before_user_keeps_first_tool_turn_and_drops_tail()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let store = BotStore::open(tmp.path().join("coven.sqlite")).await?;
+        let bot_id = BotId::new("sample")?;
+        let spec = BotSpec::new(bot_id.clone(), "Sample", VmMode::Browser);
+        store.create_bot(&spec).await?;
+
+        store
+            .save_turn_transcript(
+                &bot_id,
+                "main",
+                "Sample",
+                &[
+                    TranscriptEntry {
+                        role: TranscriptRole::User,
+                        content: "first".to_owned(),
+                        tool_name: None,
+                        tool_ok: None,
+                        created_at_unix: 1,
+                    },
+                    TranscriptEntry {
+                        role: TranscriptRole::Tool,
+                        content: "ok".to_owned(),
+                        tool_name: Some("web_search".to_owned()),
+                        tool_ok: Some(true),
+                        created_at_unix: 2,
+                    },
+                    TranscriptEntry {
+                        role: TranscriptRole::Assistant,
+                        content: "first reply".to_owned(),
+                        tool_name: None,
+                        tool_ok: None,
+                        created_at_unix: 3,
+                    },
+                ],
+                &[
+                    ChatMessage::text("user", "first"),
+                    ChatMessage::text("assistant", "first reply"),
+                ],
+            )
+            .await?;
+
+        store
+            .save_turn_transcript(
+                &bot_id,
+                "main",
+                "Sample",
+                &[
+                    TranscriptEntry {
+                        role: TranscriptRole::User,
+                        content: "second".to_owned(),
+                        tool_name: None,
+                        tool_ok: None,
+                        created_at_unix: 4,
+                    },
+                    TranscriptEntry {
+                        role: TranscriptRole::Assistant,
+                        content: "second reply".to_owned(),
+                        tool_name: None,
+                        tool_ok: None,
+                        created_at_unix: 5,
+                    },
+                ],
+                &[
+                    ChatMessage::text("user", "first"),
+                    ChatMessage::text("assistant", "first reply"),
+                    ChatMessage::text("user", "second"),
+                    ChatMessage::text("assistant", "second reply"),
+                ],
+            )
+            .await?;
+
+        store
+            .truncate_thread_before_user(&bot_id, "main", 1)
+            .await?;
+
+        let entries = store.load_thread_entries(&bot_id, "main").await?;
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0].content, "first");
+        assert_eq!(entries[1].role, TranscriptRole::Tool);
+        assert_eq!(entries[2].content, "first reply");
+
+        let chat = store.load_thread_transcript(&bot_id, "main").await?;
+        assert_eq!(chat.len(), 2);
+
+        store
+            .truncate_thread_before_user(&bot_id, "main", 0)
+            .await?;
         assert!(store.load_thread_entries(&bot_id, "main").await?.is_empty());
         assert!(
             store
