@@ -133,6 +133,8 @@ pub struct BotTurnOutcome {
     pub presence: BotPresence,
     /// Live model transcript pruned to at most the latest 3 inline screenshots.
     pub live_transcript: Vec<ChatMessage>,
+    /// Token usage from the last model step of this turn, if reported.
+    pub usage: Option<jig::TokenCounts>,
 }
 
 /// Central orchestrator owning `BotStore`, `VmLeaseManager`, `SuperGlueCompleter`,
@@ -839,6 +841,7 @@ impl BotRoster {
             sleep: sleep_directive,
             presence: final_presence,
             live_transcript,
+            usage: run_outcome.usage,
         })
     }
 
