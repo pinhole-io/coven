@@ -160,8 +160,8 @@ pub fn parse_model_catalog_body(body: &Value) -> std::result::Result<Vec<String>
 
 /// Fetches the live model catalog from the configured gateway or provider endpoint.
 ///
-/// Results are cached per resolved endpoint URL for 30 seconds. Secrets are stripped from
-/// every returned error message.
+/// Results are cached per resolved endpoint URL and credential for 30 seconds.
+/// Secrets are stripped from every returned error message.
 pub async fn fetch_model_catalog(
     http: &HttpClient,
     override_base_url: Option<&str>,
@@ -171,7 +171,7 @@ pub async fn fetch_model_catalog(
     if !allowed_gateway_url(&url) {
         return Err("model catalog URL is not allowed".to_owned());
     }
-    if let Some(cached) = fresh_cached_catalog(&url) {
+    if let Some(cached) = fresh_cached_catalog(&url, token.as_deref()) {
         return Ok(cached);
     }
 
@@ -200,7 +200,7 @@ pub async fn fetch_model_catalog(
         models = qualify_openai_ids(models);
     }
     if !models.is_empty() {
-        store_cached_catalog(&url, &models);
+        store_cached_catalog(&url, token.as_deref(), &models);
     }
     Ok(models)
 }
@@ -326,22 +326,27 @@ fn catalog_cache() -> &'static Mutex<HashMap<String, CachedCatalog>> {
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn fresh_cached_catalog(url: &str) -> Option<Vec<String>> {
+fn catalog_cache_key(url: &str, token: Option<&str>) -> String {
+    format!("{url}\n{}", token.unwrap_or(""))
+}
+
+fn fresh_cached_catalog(url: &str, token: Option<&str>) -> Option<Vec<String>> {
     let guard = catalog_cache().lock().ok()?;
-    let entry = guard.get(url)?;
+    let entry = guard.get(&catalog_cache_key(url, token))?;
     if entry.at.elapsed() > CATALOG_CACHE_TTL {
         return None;
     }
     Some(entry.models.clone())
 }
 
-fn store_cached_catalog(url: &str, models: &[String]) {
+fn store_cached_catalog(url: &str, token: Option<&str>, models: &[String]) {
+    let key = catalog_cache_key(url, token);
     if let Ok(mut guard) = catalog_cache().lock() {
-        if guard.len() >= MAX_CACHE_ENTRIES && !guard.contains_key(url) {
+        if guard.len() >= MAX_CACHE_ENTRIES && !guard.contains_key(&key) {
             guard.clear();
         }
         guard.insert(
-            url.to_owned(),
+            key,
             CachedCatalog {
                 at: Instant::now(),
                 models: models.to_vec(),
@@ -494,5 +499,40 @@ mod tests {
             ]
         );
         assert_eq!(second, first);
+    }
+
+    #[tokio::test]
+    async fn fetch_model_catalog_does_not_reuse_cache_across_tokens() {
+        let mock = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .and(header("authorization", "Bearer good-catalog-token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "object": "list",
+                "data": [{"id": "openai:gpt-6-luna"}]
+            })))
+            .mount(&mock)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .and(header("authorization", "Bearer bad-catalog-token"))
+            .respond_with(ResponseTemplate::new(401).set_body_json(json!({
+                "error": { "message": "invalid API key" }
+            })))
+            .mount(&mock)
+            .await;
+
+        let http = match HttpClient::new(ClientConfig::default()) {
+            Ok(client) => client,
+            Err(err) => panic!("{err}"),
+        };
+        match fetch_model_catalog(&http, Some(&mock.uri()), Some("good-catalog-token")).await {
+            Ok(models) => assert_eq!(models, vec!["openai:gpt-6-luna".to_owned()]),
+            Err(err) => panic!("{err}"),
+        }
+        match fetch_model_catalog(&http, Some(&mock.uri()), Some("bad-catalog-token")).await {
+            Ok(_) => panic!("a different token must not reuse the cached catalog"),
+            Err(err) => assert!(err.contains("401") || err.contains("Unauthorized")),
+        }
     }
 }

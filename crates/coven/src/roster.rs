@@ -608,11 +608,12 @@ impl BotRoster {
         }
 
         // Optional `porque` memory retrieval under disjoint `AgentScope::Bot(bot_id)`.
+        // A missing System One client, embedder, or store must not stall the bot turn.
         let porque_session_id = porque_session_uuid(&bot_id, thread_id);
         let porque_scope = bot_id.porque_scope()?;
         let modality = if unattended { "wake" } else { "text" };
         let porque_packet = if let Some(porque_state) = &self.porque {
-            porque_state
+            match porque_state
                 .turn_engine
                 .ensure_session(
                     &porque_scope,
@@ -623,21 +624,39 @@ impl BotRoster {
                     }),
                 )
                 .await
-                .map_err(|err| CovenError::Porque(err.to_string()))?;
-            let packet = porque_state
-                .turn_engine
-                .prepare_turn_context(
-                    &porque_scope,
-                    porque_session_id,
-                    user_text,
-                    modality,
-                    None,
-                    &[],
-                    &[],
-                )
-                .await
-                .map_err(|err| CovenError::Porque(err.to_string()))?;
-            Some(packet)
+            {
+                Ok(_) => match porque_state
+                    .turn_engine
+                    .prepare_turn_context(
+                        &porque_scope,
+                        porque_session_id,
+                        user_text,
+                        modality,
+                        None,
+                        &[],
+                        &[],
+                    )
+                    .await
+                {
+                    Ok(packet) => Some(packet),
+                    Err(err) => {
+                        tracing::warn!(
+                            bot_id = %bot_id,
+                            error = %err,
+                            "porque memory retrieval failed"
+                        );
+                        None
+                    }
+                },
+                Err(err) => {
+                    tracing::warn!(
+                        bot_id = %bot_id,
+                        error = %err,
+                        "porque session ensure failed"
+                    );
+                    None
+                }
+            }
         } else {
             None
         };
@@ -783,8 +802,8 @@ impl BotRoster {
             run_outcome.loop_state,
         );
 
-        if let (Some(porque_state), Some(pkt)) = (&self.porque, porque_packet.as_ref()) {
-            porque_state
+        if let (Some(porque_state), Some(pkt)) = (&self.porque, porque_packet.as_ref())
+            && let Err(err) = porque_state
                 .turn_engine
                 .persist_external_turn(
                     &porque_scope,
@@ -796,7 +815,12 @@ impl BotRoster {
                     pkt,
                 )
                 .await
-                .map_err(|err| CovenError::Porque(err.to_string()))?;
+        {
+            tracing::warn!(
+                bot_id = %bot_id,
+                error = %err,
+                "porque memory persist failed"
+            );
         }
 
         let sleep_directive = sleep_slot.take();
@@ -1171,84 +1195,167 @@ mod tests {
 
     fn sse_tool_call(call_id: &str, name: &str, args: &Value) -> String {
         let args_str = serde_json::to_string(args).unwrap_or_default();
-        let chunk_start = json!({
-            "id": "chatcmpl-coven",
-            "choices": [{
-                "index": 0,
-                "delta": {
-                    "tool_calls": [{
-                        "index": 0,
-                        "id": call_id,
-                        "type": "function",
-                        "function": { "name": name, "arguments": "" }
+        let events = [
+            json!({"type": "response.created", "response": {"id": "resp-coven-tool"}}),
+            json!({
+                "type": "response.function_call_arguments.done",
+                "call_id": call_id,
+                "name": name,
+                "arguments": args_str
+            }),
+            json!({
+                "type": "response.completed",
+                "response": {
+                    "id": "resp-coven-tool",
+                    "usage": { "input_tokens": 12, "output_tokens": 6, "total_tokens": 18 },
+                    "output": [{
+                        "type": "function_call",
+                        "call_id": call_id,
+                        "name": name,
+                        "arguments": args_str
                     }]
-                },
-                "finish_reason": null
-            }]
-        });
-        let chunk_finish = json!({
-            "id": "chatcmpl-coven",
-            "choices": [{
-                "index": 0,
-                "delta": {
-                    "tool_calls": [{
-                        "index": 0,
-                        "function": { "arguments": args_str }
-                    }]
-                },
-                "finish_reason": "tool_calls"
-            }],
-            "usage": { "prompt_tokens": 12, "completion_tokens": 6, "total_tokens": 18 }
-        });
-        format!("data: {chunk_start}\n\ndata: {chunk_finish}\n\ndata: [DONE]\n\n")
+                }
+            }),
+        ];
+        events
+            .into_iter()
+            .map(|event| format!("data: {event}\n\n"))
+            .collect()
     }
 
     fn sse_text_reply(text: &str) -> String {
-        let chunk_delta = json!({
-            "id": "chatcmpl-coven",
-            "choices": [{
-                "index": 0,
-                "delta": { "role": "assistant", "content": text },
-                "finish_reason": null
-            }]
-        });
-        let chunk_stop = json!({
-            "id": "chatcmpl-coven",
-            "choices": [{
-                "index": 0,
-                "delta": {},
-                "finish_reason": "stop"
-            }],
-            "usage": { "prompt_tokens": 15, "completion_tokens": 8, "total_tokens": 23 }
-        });
-        format!("data: {chunk_delta}\n\ndata: {chunk_stop}\n\ndata: [DONE]\n\n")
+        let events = [
+            json!({"type": "response.created", "response": {"id": "resp-coven-text"}}),
+            json!({"type": "response.output_text.delta", "delta": text}),
+            json!({
+                "type": "response.completed",
+                "response": {
+                    "id": "resp-coven-text",
+                    "usage": { "input_tokens": 15, "output_tokens": 8, "total_tokens": 23 },
+                    "output": [{
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [{ "type": "output_text", "text": text }]
+                    }]
+                }
+            }),
+        ];
+        events
+            .into_iter()
+            .map(|event| format!("data: {event}\n\n"))
+            .collect()
+    }
+
+    fn planner_sse(body: &Value) -> Option<String> {
+        if body.get("tools").is_some() {
+            return None;
+        }
+        let instruction = body
+            .pointer("/input/0/content")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let payload = if instruction.starts_with("Return one JSON spec.") {
+            json!({
+                "goal": "Complete the bot turn",
+                "done": "The requested work is finished"
+            })
+        } else if instruction.starts_with("Return one JSON plan.") {
+            json!({
+                "tasks": [{
+                    "id": "work",
+                    "requirements": ["goal"],
+                    "verification": "reply",
+                    "resources": [],
+                    "depends_on": [],
+                    "parallel": false
+                }]
+            })
+        } else {
+            json!({
+                "proposed": "light",
+                "facts": {
+                    "code_change": false,
+                    "side_effect": false,
+                    "irreversible": false,
+                    "multi_requirement": false,
+                    "multi_system": false
+                },
+                "intent": {
+                    "goal": true,
+                    "constraints": true,
+                    "done": true,
+                    "out_of_scope": true
+                },
+                "clarify_blocked": false,
+                "unfamiliar": false,
+                "explore_requested": false,
+                "clarify_stalled": false,
+                "spec_approved": true,
+                "plan_approved": true,
+                "user_accepted": true
+            })
+        };
+        Some(sse_text_reply(&payload.to_string()))
+    }
+
+    fn request_tool_names(body: &Value) -> Vec<String> {
+        let Some(tools) = body.get("tools").and_then(Value::as_array) else {
+            return Vec::new();
+        };
+        tools
+            .iter()
+            .filter_map(|tool| {
+                tool.get("name")
+                    .or_else(|| tool.pointer("/function/name"))
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned)
+            })
+            .collect()
     }
 
     fn count_image_parts_in_request(body: &Value) -> (usize, usize) {
         let mut images = 0usize;
         let mut pruned_markers = 0usize;
+        let mut visit_parts = |parts: &[Value]| {
+            for part in parts {
+                match part.get("type").and_then(Value::as_str) {
+                    Some("image_url")
+                        if part
+                            .pointer("/image_url/url")
+                            .and_then(Value::as_str)
+                            .is_some_and(|u| u.starts_with("data:image/jpeg;base64,")) =>
+                    {
+                        images += 1;
+                    }
+                    Some("input_image")
+                        if part
+                            .get("image_url")
+                            .and_then(Value::as_str)
+                            .is_some_and(|u| u.starts_with("data:image/jpeg;base64,")) =>
+                    {
+                        images += 1;
+                    }
+                    Some("text" | "input_text")
+                        if part.get("text").and_then(Value::as_str)
+                            == Some(PRIOR_SCREENSHOT_OMITTED) =>
+                    {
+                        pruned_markers += 1;
+                    }
+                    _ => {}
+                }
+            }
+        };
         if let Some(messages) = body.get("messages").and_then(Value::as_array) {
             for msg in messages {
                 if let Some(parts) = msg.get("content").and_then(Value::as_array) {
-                    for part in parts {
-                        match part.get("type").and_then(Value::as_str) {
-                            Some("image_url")
-                                if part
-                                    .pointer("/image_url/url")
-                                    .and_then(Value::as_str)
-                                    .is_some_and(|u| u.starts_with("data:image/jpeg;base64,")) =>
-                            {
-                                images += 1;
-                            }
-                            Some("text")
-                                if part.get("text").and_then(Value::as_str)
-                                    == Some(PRIOR_SCREENSHOT_OMITTED) =>
-                            {
-                                pruned_markers += 1;
-                            }
-                            _ => {}
-                        }
-                    }
+                    visit_parts(parts);
+                }
+            }
+        }
+        if let Some(items) = body.get("input").and_then(Value::as_array) {
+            for item in items {
+                if let Some(parts) = item.get("content").and_then(Value::as_array) {
+                    visit_parts(parts);
                 }
             }
         }
@@ -1283,9 +1390,12 @@ mod tests {
         let round_for_mock = Arc::clone(&round);
 
         Mock::given(method("POST"))
-            .and(path("/v1/chat/completions"))
+            .and(path("/v1/responses"))
             .respond_with(move |req: &Request| {
                 let parsed: Value = serde_json::from_slice(&req.body).unwrap_or_default();
+                if let Some(sse) = planner_sse(&parsed) {
+                    return ResponseTemplate::new(200).set_body_raw(sse, "text/event-stream");
+                }
                 if let Ok(mut guard) = captured_for_mock.lock() {
                     guard.push(parsed);
                 }
@@ -1348,7 +1458,10 @@ mod tests {
             assert_eq!(count_image_parts_in_request(&bodies[3]), (2, 0));
             assert_eq!(count_image_parts_in_request(&bodies[4]), (3, 0));
             assert_eq!(count_image_parts_in_request(&bodies[5]), (4, 0));
-            assert_eq!(count_image_parts_in_request(&bodies[6]), (4, 0));
+            // A chained Responses round sends only the new tool output.
+            // Prior screenshots stay on the server through `previous_response_id`.
+            assert!(bodies[6].get("previous_response_id").is_some());
+            assert_eq!(count_image_parts_in_request(&bodies[6]), (0, 0));
         }
 
         // Verify live transcript keeps latest 3 screenshots and replaces the oldest 1.
@@ -1455,17 +1568,14 @@ mod tests {
         let saw_tool_names: Arc<StdMutex<Vec<String>>> = Arc::new(StdMutex::new(Vec::new()));
         let saw_for_mock = Arc::clone(&saw_tool_names);
         Mock::given(method("POST"))
-            .and(path("/v1/chat/completions"))
+            .and(path("/v1/responses"))
             .respond_with(move |req: &Request| {
                 let parsed: Value = serde_json::from_slice(&req.body).unwrap_or_default();
-                if let Some(tools) = parsed.get("tools").and_then(Value::as_array)
-                    && let Ok(mut names) = saw_for_mock.lock()
-                {
-                    for t in tools {
-                        if let Some(name) = t.pointer("/function/name").and_then(Value::as_str) {
-                            names.push(name.to_owned());
-                        }
-                    }
+                if let Some(sse) = planner_sse(&parsed) {
+                    return ResponseTemplate::new(200).set_body_raw(sse, "text/event-stream");
+                }
+                if let Ok(mut names) = saw_for_mock.lock() {
+                    names.extend(request_tool_names(&parsed));
                 }
                 ResponseTemplate::new(200)
                     .set_body_raw(sse_text_reply("Desktop ready."), "text/event-stream")
@@ -1514,17 +1624,14 @@ mod tests {
         let exposed_tools: Arc<StdMutex<Vec<String>>> = Arc::new(StdMutex::new(Vec::new()));
         let exposed_for_mock = Arc::clone(&exposed_tools);
         Mock::given(method("POST"))
-            .and(path("/v1/chat/completions"))
+            .and(path("/v1/responses"))
             .respond_with(move |req: &Request| {
                 let parsed: Value = serde_json::from_slice(&req.body).unwrap_or_default();
-                if let Some(tools) = parsed.get("tools").and_then(Value::as_array)
-                    && let Ok(mut guard) = exposed_for_mock.lock()
-                {
-                    for t in tools {
-                        if let Some(name) = t.pointer("/function/name").and_then(Value::as_str) {
-                            guard.push(name.to_owned());
-                        }
-                    }
+                if let Some(sse) = planner_sse(&parsed) {
+                    return ResponseTemplate::new(200).set_body_raw(sse, "text/event-stream");
+                }
+                if let Ok(mut guard) = exposed_for_mock.lock() {
+                    guard.extend(request_tool_names(&parsed));
                 }
                 ResponseTemplate::new(200).set_body_raw(
                     sse_text_reply("Unattended check clean."),
@@ -1601,8 +1708,12 @@ mod tests {
         let round = Arc::new(AtomicUsize::new(0));
         let round_for_mock = Arc::clone(&round);
         Mock::given(method("POST"))
-            .and(path("/v1/chat/completions"))
-            .respond_with(move |_req: &Request| {
+            .and(path("/v1/responses"))
+            .respond_with(move |req: &Request| {
+                let parsed: Value = serde_json::from_slice(&req.body).unwrap_or_default();
+                if let Some(sse) = planner_sse(&parsed) {
+                    return ResponseTemplate::new(200).set_body_raw(sse, "text/event-stream");
+                }
                 let idx = round_for_mock.fetch_add(1, Ordering::SeqCst);
                 let sse = if idx == 0 {
                     sse_tool_call(
@@ -1660,17 +1771,14 @@ mod tests {
         let saw_tool_names: Arc<StdMutex<Vec<String>>> = Arc::new(StdMutex::new(Vec::new()));
         let saw_for_mock = Arc::clone(&saw_tool_names);
         Mock::given(method("POST"))
-            .and(path("/v1/chat/completions"))
+            .and(path("/v1/responses"))
             .respond_with(move |req: &Request| {
                 let parsed: Value = serde_json::from_slice(&req.body).unwrap_or_default();
-                if let Some(tools) = parsed.get("tools").and_then(Value::as_array)
-                    && let Ok(mut names) = saw_for_mock.lock()
-                {
-                    for t in tools {
-                        if let Some(name) = t.pointer("/function/name").and_then(Value::as_str) {
-                            names.push(name.to_owned());
-                        }
-                    }
+                if let Some(sse) = planner_sse(&parsed) {
+                    return ResponseTemplate::new(200).set_body_raw(sse, "text/event-stream");
+                }
+                if let Ok(mut names) = saw_for_mock.lock() {
+                    names.extend(request_tool_names(&parsed));
                 }
                 ResponseTemplate::new(200)
                     .set_body_raw(sse_text_reply("Browser ready."), "text/event-stream")
