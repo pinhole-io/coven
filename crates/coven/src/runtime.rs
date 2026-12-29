@@ -301,15 +301,10 @@ pub fn build_coven_workflows(max_rounds: u32) -> WorkflowRegistry {
     registry
 }
 
-/// Assembles per-turn volatile prompt blocks for `spec` (custom bot prompt, Charlotte credential
-/// profile guide when `Browser`/`Hybrid`, and optional `porque` memory context).
+/// Assembles the stable prompt blocks for `spec` (custom bot prompt and the Charlotte credential
+/// profile guide when `Browser`/`Hybrid`).
 #[must_use]
-pub fn build_volatile_blocks(
-    spec: &BotSpec,
-    lockbox: Option<&Lockbox>,
-    porque_dynamic_md: Option<&str>,
-    unattended: bool,
-) -> Vec<String> {
+pub fn build_stable_blocks(spec: &BotSpec, lockbox: Option<&Lockbox>) -> Vec<String> {
     let mut blocks = Vec::new();
     if !spec.system_prompt.trim().is_empty() {
         blocks.push(format!("## Bot role\n{}", spec.system_prompt.trim()));
@@ -322,6 +317,14 @@ pub fn build_volatile_blocks(
             spec.vm_mode == VmMode::Hybrid,
         ));
     }
+    blocks
+}
+
+/// Assembles per-turn volatile prompt blocks (the unattended wake note and optional `porque`
+/// memory context).
+#[must_use]
+pub fn build_volatile_blocks(porque_dynamic_md: Option<&str>, unattended: bool) -> Vec<String> {
+    let mut blocks = Vec::new();
     if unattended {
         blocks.push(
             "## Unattended wake turn\nYou were woken automatically by your scheduled wake timer. No human is actively watching unless notified; do not call ask_user or request_human_takeover. Complete your check and call bot_sleep again if another follow-up is needed."

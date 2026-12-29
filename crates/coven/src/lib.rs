@@ -32,7 +32,7 @@ pub use roster::{
 pub use runtime::{
     ANSWER_LANE_ID, BROWSER_AGENT_SPEC, BROWSER_DOM_LANE_ID, CODE_VM_LANE_ID, CODING_AGENT_SPEC,
     DESKTOP_PIXEL_LANE_ID, HYBRID_AGENT_SPEC, agent_spec_for_mode, build_coven_workflows,
-    build_multi_lane_drivers, build_sole_tool_driver, build_volatile_blocks,
+    build_multi_lane_drivers, build_sole_tool_driver, build_stable_blocks, build_volatile_blocks,
 };
 pub use spec::{
     BotId, BotIdError, BotPresence, BotSpec, BotSummary, BotTurnEvent, DEFAULT_BROWSER_IMAGE,

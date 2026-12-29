@@ -39,7 +39,7 @@ use uuid::Uuid;
 use crate::error::{CovenError, Result};
 use crate::runtime::{
     agent_spec_for_mode, build_coven_workflows, build_multi_lane_drivers, build_sole_tool_driver,
-    build_volatile_blocks,
+    build_stable_blocks, build_volatile_blocks,
 };
 use crate::spec::{
     BotId, BotPresence, BotSpec, BotSummary, BotTurnEvent, TranscriptEntry, TranscriptRole, VmMode,
@@ -661,9 +661,8 @@ impl BotRoster {
             None
         };
 
+        let stable = build_stable_blocks(spec, self.lockbox.as_deref());
         let volatile = build_volatile_blocks(
-            spec,
-            self.lockbox.as_deref(),
             porque_packet
                 .as_ref()
                 .map(|pkt| pkt.dynamic_prompt_md.as_str()),
@@ -703,6 +702,7 @@ impl BotRoster {
                 history: &prior_history,
                 transcript: &prior_transcript,
                 user_text,
+                stable: &stable,
                 volatile: &volatile,
                 cancel: cancel.clone(),
                 single: true,
