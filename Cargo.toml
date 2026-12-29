@@ -42,7 +42,19 @@ uuid = { version = "1", features = ["serde", "v4", "v5"] }
 wiremock = "0.6"
 
 [workspace.lints.clippy]
+dbg_macro = "warn"
+exit = "warn"
 expect_used = "warn"
+get_unwrap = "warn"
+indexing_slicing = "warn"
+mem_forget = "warn"
+panic = "warn"
+string_slice = "warn"
+todo = "warn"
+too_many_arguments = "warn"
+type_complexity = "warn"
+unimplemented = "warn"
+unwrap_in_result = "warn"
 unwrap_used = "warn"
 
 [patch."https://github.com/pinhole-io/superglue"]
