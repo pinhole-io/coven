@@ -1802,4 +1802,104 @@ mod tests {
         assert!(!tools_exposed.iter().any(|n| n == "fetch"));
         Ok(())
     }
+
+    async fn cache_eval_roster(
+        dir: &std::path::Path,
+        vm: &KevinMockServer,
+        server: Option<&jig::cache_eval::CaptureServer>,
+    ) -> std::result::Result<(BotRoster, BotId), Box<dyn std::error::Error>> {
+        let store = BotStore::open(dir.join("coven.sqlite")).await?;
+        let vm_manager = Arc::new(VmLeaseManager::new(vm.client(), store.clone()));
+        let mut roster = BotRoster::new(store, vm_manager)?.with_config(BotRosterConfig {
+            force_sole_driver: true,
+            ..BotRosterConfig::default()
+        });
+        if let Some(server) = server {
+            roster = roster.with_base_url(server.url());
+            roster.set_credentials(server.credentials());
+        }
+        let bot_id = BotId::parse("cache-eval")?;
+        roster
+            .create_bot(BotSpec::new(bot_id.clone(), "Cache Eval", VmMode::Coding))
+            .await?;
+        Ok((roster, bot_id))
+    }
+
+    #[tokio::test]
+    async fn cache_eval_consecutive_bot_turns_reuse_the_prefix() -> TestResult {
+        use jig::cache_eval::{CaptureServer, Reply, check_turns, engineering_reply};
+
+        let server = CaptureServer::start(|_, call| {
+            if let Some(reply) = engineering_reply(call) {
+                return reply;
+            }
+            let start = call.current_user_index().unwrap_or(0);
+            if call.has_tools() && !call.history[start..].iter().any(|s| s.tool_result) {
+                Reply::tool("vm_exec", json!({ "command": "uname -a" }))
+            } else {
+                Reply::text("The bot host is ready.")
+            }
+        })
+        .await?;
+        let vm = KevinMockServer::start().await;
+        let tmp = tempfile::tempdir()?;
+        let (roster, bot_id) = cache_eval_roster(tmp.path(), &vm, Some(&server)).await?;
+        let mut turns = Vec::new();
+        for text in [
+            "Check the host.",
+            "Check the host again.",
+            "Check it once more.",
+        ] {
+            let outcome = roster
+                .run_turn(BotTurnRequest::user(bot_id.clone(), text))
+                .await?;
+            assert_eq!(outcome.reply, "The bot host is ready.");
+            turns.push(server.take());
+        }
+        check_turns("coven bot", &turns, 15)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "calls live providers"]
+    async fn cache_eval_live_bot_turns() -> TestResult {
+        use jig::cache_eval::{
+            RECALL_FACT, UsageLog, check_context_followed, check_recall, engineering_prompts,
+        };
+
+        let provider = superglue::providers::parse_model_ref(crate::models::DEFAULT_MODEL).provider;
+        if !crate::models::provider_credentials_from_env().has_key(provider) {
+            return Err(format!("set {}", provider.env_var_for_key()).into());
+        }
+        let vm = KevinMockServer::start().await;
+        let tmp = tempfile::tempdir()?;
+        let (roster, bot_id) = cache_eval_roster(tmp.path(), &vm, None).await?;
+        let log = UsageLog::attach_live(roster.completer());
+        let [fact, recall, tool, bye] = engineering_prompts(
+            &format!("Remember this dock code: {RECALL_FACT}. Reply briefly."),
+            "What dock code did I give you? Include that code in a short reply.",
+            "Call the vm_exec tool with the command `uname -a` and report the output.",
+        );
+        for (index, prompt) in [fact, recall, tool, bye].iter().enumerate() {
+            log.label(format!("turn {}", index + 1));
+            let outcome = roster
+                .run_turn(BotTurnRequest::user(bot_id.clone(), prompt.as_str()))
+                .await?;
+            let reply = &outcome.reply;
+            if index == 1 {
+                check_recall(reply)?;
+            }
+            if index == 2 {
+                let called = outcome
+                    .live_transcript
+                    .iter()
+                    .flat_map(|message| message.tool_calls.iter().flatten())
+                    .any(|call| call.function.name == "vm_exec");
+                assert!(called, "{reply}");
+            }
+            check_context_followed(reply)?;
+        }
+        log.finish("coven bot")?;
+        Ok(())
+    }
 }

@@ -30,6 +30,7 @@ tracing.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+jig = { path = "../../../jig", features = ["test-util"] }
 kevin = { path = "../../../kevin/crates/kevin", features = ["test-util"] }
 lockbox = { path = "../../../lockbox", features = ["test-util"] }
 tempfile.workspace = true
